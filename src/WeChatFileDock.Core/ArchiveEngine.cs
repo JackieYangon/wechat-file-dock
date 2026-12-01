@@ -1,0 +1,339 @@
+﻿using System.Security.Cryptography;
+using System.Threading.Channels;
+namespace WeChatFileDock.Core;
+
+public sealed class ArchiveEngine : IAsyncDisposable
+{
+    private readonly ArchiveStore _store;
+    private readonly string _root;
+    private readonly IReadOnlyList<SourceFolder> _sources;
+    private readonly HashSet<FileCategory> _categories;
+    private readonly ArchiveOptions _options;
+    private readonly RollingLog _log;
+    private readonly Channel<(string Path, string SourceId)> _queue = Channel.CreateBounded<(string,string)>(new BoundedChannelOptions(4096) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
+    private readonly Dictionary<string,bool> _pending = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _queueLock = new();
+    private readonly SemaphoreSlim _copyGate = new(1,1);
+    private readonly SemaphoreSlim _scanGate = new(1,1);
+    private readonly CancellationTokenSource _stop = new();
+    private readonly Dictionary<string, FileSystemWatcher> _watchers = new(StringComparer.OrdinalIgnoreCase);
+    private Task? _worker, _periodic, _initialScan;
+    private volatile bool _paused;
+    private bool _started;
+    public bool IsPaused => _paused;
+    public int PendingCount { get { lock(_queueLock) return _pending.Count; } }
+    public event EventHandler<string>? StatusChanged;
+    public event EventHandler? Changed;
+    public event EventHandler<ScanProgress>? ScanProgressChanged;
+    public ArchiveEngine(ArchiveStore store, string archiveRoot, IReadOnlyList<SourceFolder> sources,
+        IEnumerable<FileCategory>? categories = null, ArchiveOptions? options = null)
+    {
+        _store=store; _root=PathPolicy.Normalize(archiveRoot); _sources=sources.Where(s=>s.Enabled).ToArray();
+        _categories=(categories ?? Enum.GetValues<FileCategory>()).ToHashSet(); _options=options ?? new();
+        _log=new RollingLog(Path.Combine(Path.GetDirectoryName(store.DatabasePath)!,"Logs"));
+        PathPolicy.Validate(_root,_sources);
+    }
+    public async Task StartAsync(bool importExisting = true)
+    {
+        if(_started) return;
+        await _store.InitializeAsync();
+        Directory.CreateDirectory(_root); PathPolicy.Validate(_root,_sources);
+        await _store.RegisterArchiveRootAsync(_root);
+        await RecoverAsync(_stop.Token);
+        // Baseline before watchers, then a full scan catches files arriving during watcher setup.
+        if(!importExisting)
+        {
+            await Task.Run(async () =>
+            {
+                int count=0;
+                foreach(var source in _sources)
+                {
+                    if(await _store.HasBaselineAsync(source) || !Directory.Exists(source.Path)) continue;
+                    foreach(var file in PathPolicy.EnumerateFiles(source.Path, ex=>_log.Write("建立现有文件基线失败",ex),_stop.Token))
+                    {
+                        var info=new FileInfo(file);
+                        if(info.Exists && !await _store.HasUnchangedAsync(source.Id,file,info.Length,info.LastWriteTimeUtc))
+                            await _store.RecordStateAsync(source.Id,file,"Skipped","首次配置选择不导入已有文件。",info.Length,info.LastWriteTimeUtc);
+                        if(++count % 100 == 0) ScanProgressChanged?.Invoke(this,new(count,null,true));
+                    }
+                    await _store.CompleteBaselineAsync(source);
+                }
+                ScanProgressChanged?.Invoke(this,new(count,null,false));
+            },_stop.Token);
+        }
+        _started=true;
+        _worker=Task.Run(WorkerAsync);
+        EnsureWatchers();
+        _initialScan=ScanAsync(_stop.Token);
+        _periodic=Task.Run(PeriodicAsync);
+        Report(_sources.Count==0 ? "尚未选择来源目录；已归档文件仍可浏览。" : "正在监控；文件写入稳定后自动归档。");
+    }
+    public void Pause() { _paused=true; Report("已暂停归档；已有文件仍可使用。正在提交的副本会安全完成。"); }
+    public void Resume() { _paused=false; Report("已恢复归档。"); }
+    private void Report(string message) => StatusChanged?.Invoke(this,message);
+    public async Task ScanAsync(CancellationToken token = default)
+    {
+        using var linked=CancellationTokenSource.CreateLinkedTokenSource(token,_stop.Token);
+        var ct=linked.Token;
+        if(!await _scanGate.WaitAsync(0,ct)) { Report("已有扫描正在进行。"); return; }
+        int count=0;
+        try
+        {
+            ScanProgressChanged?.Invoke(this,new(0,null,true)); Report("正在扫描来源目录…");
+            await Task.Run(async () =>
+            {
+                foreach(var source in _sources)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if(!Directory.Exists(source.Path)) { Report("来源目录暂不可用，请检查磁盘或重新检测；已有归档仍可使用。"); continue; }
+                    foreach(var file in PathPolicy.EnumerateFiles(source.Path,ex=>{_log.Write("扫描目录失败",ex); Report("部分目录无法访问，请查看日志或重新选择来源。");},ct))
+                    {
+                        await EnqueueAsync(file,source.Id,ct);
+                        if(++count % 100 == 0) ScanProgressChanged?.Invoke(this,new(count,null,true));
+                    }
+                }
+            },ct);
+            Report($"扫描完成：发现 {count} 个文件，等待归档 {PendingCount} 个。");
+        }
+        catch(OperationCanceledException) { Report("扫描已取消；已入队的任务将继续处理。"); }
+        catch(Exception ex) { _log.Write("扫描失败",ex); Report("扫描未完成，请检查来源权限并重试。"); }
+        finally { ScanProgressChanged?.Invoke(this,new(count,null,false)); _scanGate.Release(); }
+    }
+    private void Enqueue(string path,string sourceId)
+    {
+        if(PathPolicy.IsTemporaryOrThumbnail(path)) return;
+        lock(_queueLock)
+        {
+            if(_pending.ContainsKey(path)) { _pending[path]=true; return; }
+            _pending[path]=false;
+            if(!_queue.Writer.TryWrite((path,sourceId))) { _pending.Remove(path); Report("任务较多；低频补扫会补齐未入队的文件。"); }
+        }
+    }
+    private async Task EnqueueAsync(string path,string sourceId,CancellationToken ct)
+    {
+        if(PathPolicy.IsTemporaryOrThumbnail(path)) return;
+        lock(_queueLock)
+        {
+            if(_pending.ContainsKey(path)) { _pending[path]=true; return; }
+            _pending[path]=false;
+        }
+        try { await _queue.Writer.WriteAsync((path,sourceId),ct); }
+        catch { lock(_queueLock) _pending.Remove(path); throw; }
+    }
+    private void EnsureWatchers()
+    {
+        foreach(var source in _sources)
+        {
+            if(_watchers.TryGetValue(source.Path,out var existing))
+            {
+                if(Directory.Exists(source.Path) && existing.EnableRaisingEvents) continue;
+                existing.Dispose(); _watchers.Remove(source.Path);
+            }
+            if(!Directory.Exists(source.Path)) continue;
+            try
+            {
+                PathPolicy.RejectLinks(source.Path);
+                var watcher=new FileSystemWatcher(source.Path) { IncludeSubdirectories=true, NotifyFilter=NotifyFilters.FileName|NotifyFilters.DirectoryName|NotifyFilters.Size|NotifyFilters.LastWrite, InternalBufferSize=32*1024 };
+                watcher.Created += (_,e)=>Enqueue(e.FullPath,source.Id);
+                watcher.Changed += (_,e)=>Enqueue(e.FullPath,source.Id);
+                watcher.Renamed += (_,e)=>Enqueue(e.FullPath,source.Id);
+                watcher.Error += (_,e)=> { _log.Write("文件监听丢失事件；补扫将恢复",e.GetException()); try { watcher.EnableRaisingEvents=false; } catch(ObjectDisposedException) {} Report("监听中断；将自动重连并补扫。"); };
+                watcher.EnableRaisingEvents=true; _watchers[source.Path]=watcher;
+            }
+            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException) { _log.Write("无法监听目录",ex); Report("来源目录暂不可监控，请检查权限或重新选择。"); }
+        }
+    }
+    private async Task PeriodicAsync()
+    {
+        try
+        {
+            using var timer=new PeriodicTimer(_options.RescanInterval);
+            while(await timer.WaitForNextTickAsync(_stop.Token)) { EnsureWatchers(); await ScanAsync(_stop.Token); }
+        }
+        catch(OperationCanceledException) {}
+        catch(Exception ex) { _log.Write("定时补扫失败",ex); Report("补扫服务出现错误，请重新启动应用并查看日志。"); }
+    }
+    private async Task WorkerAsync()
+    {
+        try
+        {
+            await foreach(var item in _queue.Reader.ReadAllAsync(_stop.Token))
+            {
+                while(_paused) await Task.Delay(200,_stop.Token);
+                lock(_queueLock) if(_pending.ContainsKey(item.Path)) _pending[item.Path]=false;
+                try
+                {
+                    if(Directory.Exists(item.Path))
+                    {
+                        foreach(var file in PathPolicy.EnumerateFiles(item.Path,ex=>_log.Write("导入移动目录失败",ex),_stop.Token)) Enqueue(file,item.SourceId);
+                    }
+                    else await ArchiveFileAsync(item.Path,item.SourceId,_stop.Token);
+                }
+                catch(OperationCanceledException) when(_stop.IsCancellationRequested) { break; }
+                catch(Exception ex) { _log.Write("处理队列任务失败",ex); Report("有文件未能归档；其他文件会继续处理。"); }
+                finally
+                {
+                    bool dirty;
+                    lock(_queueLock) { dirty=_pending.GetValueOrDefault(item.Path); _pending.Remove(item.Path); }
+                    if(dirty && !_stop.IsCancellationRequested) Enqueue(item.Path,item.SourceId);
+                }
+            }
+        }
+        catch(OperationCanceledException) {}
+    }
+    public async Task<ArchiveRecord?> ArchiveFileAsync(string sourcePath,string sourceId,CancellationToken token = default)
+    {
+        using var linked=CancellationTokenSource.CreateLinkedTokenSource(token,_stop.Token); var ct=linked.Token;
+        sourcePath=Path.GetFullPath(sourcePath);
+        var source=_sources.FirstOrDefault(s=>s.Id==sourceId && PathPolicy.IsWithin(sourcePath,s.Path)) ?? throw new ArgumentException("文件不在已选择的来源目录内。");
+        if(PathPolicy.IsTemporaryOrThumbnail(sourcePath)) return null;
+        await _copyGate.WaitAsync(ct);
+        try
+        {
+            PathPolicy.Validate(_root,_sources); PathPolicy.RejectLinks(sourcePath);
+            Exception? last=null;
+            for(int attempt=0; attempt<_options.RetryCount; attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                try { return await CopyStableAsync(sourcePath,source,ct); }
+                catch(Exception ex) when(ex is IOException or UnauthorizedAccessException)
+                {
+                    last=ex;
+                    if(attempt+1<_options.RetryCount) await Task.Delay(TimeSpan.FromMilliseconds(300*(1<<attempt)),ct);
+                }
+            }
+            _log.Write("文件归档失败",last);
+            await _store.RecordStateAsync(sourceId,sourcePath,"Failed",File.Exists(sourcePath)?"文件正在写入、被占用或目标不可写；下次补扫将重试。":"源文件在归档完成前消失；无法恢复尚未复制的内容。");
+            Changed?.Invoke(this,EventArgs.Empty); Report("部分文件未完成归档；请检查空间、权限或等待下次补扫。");
+            return null;
+        }
+        finally { _copyGate.Release(); }
+    }
+    private async Task<ArchiveRecord?> CopyStableAsync(string path,SourceFolder source,CancellationToken ct)
+    {
+        var before=new FileInfo(path); if(!before.Exists) throw new FileNotFoundException("来源文件不存在。",path);
+        long size=before.Length; DateTimeOffset modified=before.LastWriteTimeUtc;
+        if(await _store.HasUnchangedAsync(source.Id,path,size,modified)) return null;
+        for(int i=0;i<_options.StableSamples;i++)
+        {
+            await Task.Delay(_options.StabilityInterval,ct); before.Refresh();
+            if(!before.Exists || size!=before.Length || modified!=before.LastWriteTimeUtc) throw new IOException("来源文件仍在变化。");
+        }
+        // FileShare.Read denies concurrent write/delete handles on Windows while copying.
+        await using var input=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,1024*1024,FileOptions.Asynchronous|FileOptions.SequentialScan);
+        before.Refresh(); if(before.Length!=size || before.LastWriteTimeUtc!=modified || input.Length!=size) throw new IOException("打开时文件发生变化。");
+        byte[] header=new byte[32]; int headerSize=await input.ReadAsync(header,ct); input.Position=0;
+        var classification=FileClassifier.Classify(Path.GetExtension(path),header.AsSpan(0,headerSize));
+        if(!_categories.Contains(classification.Category)) return null;
+        string directory=Path.Combine(_root,PathPolicy.SafeName(source.Id),classification.Category.ToString(),modified.ToString("yyyy-MM"));
+        PathPolicy.RejectLinks(directory); Directory.CreateDirectory(directory); PathPolicy.RejectLinks(directory);
+        string temporary=Path.Combine(directory,".wfd-"+Guid.NewGuid().ToString("N")+".partial");
+        long? preparedId=null;
+        try
+        {
+            string hash;
+            await using(var output=new FileStream(temporary,FileMode.CreateNew,FileAccess.Write,FileShare.None,1024*1024,FileOptions.Asynchronous|FileOptions.WriteThrough))
+            using(var hasher=IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+            {
+                byte[] buffer=new byte[1024*1024]; int read;
+                while((read=await input.ReadAsync(buffer,ct))>0) { hasher.AppendData(buffer,0,read); await output.WriteAsync(buffer.AsMemory(0,read),ct); }
+                await output.FlushAsync(ct); output.Flush(true);
+                hash=Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+            }
+            before.Refresh();
+            if(!before.Exists || before.Length!=size || before.LastWriteTimeUtc!=modified || new FileInfo(temporary).Length!=size) throw new IOException("复制前后来源状态不一致。");
+            if(await HashAsync(temporary,ct)!=hash) throw new IOException("副本内容校验失败。");
+            var same=await _store.FindContentAsync(source.Id,path,hash);
+            if(same!=null && (same.Status=="Ignored" || File.Exists(same.ArchivePath)))
+            {
+                await _store.UpdateSignatureAsync(same.Id,size,modified); File.Delete(temporary); return same;
+            }
+            string name=PathPolicy.SafeName(Path.GetFileName(path));
+            if((Path.GetExtension(name).Equals(".dat",StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(Path.GetExtension(name))) && classification.ActualExtension!=null)
+                name += classification.ActualExtension;
+            string destination=Path.Combine(directory,name);
+            if(File.Exists(destination) && await HashAsync(destination,ct)!=hash)
+                destination=Path.Combine(directory,Path.GetFileNameWithoutExtension(name)+"~"+hash[..12]+Path.GetExtension(name));
+            if(File.Exists(destination) && await HashAsync(destination,ct)!=hash)
+                destination=Path.Combine(directory,Path.GetFileNameWithoutExtension(name)+"~"+hash+Path.GetExtension(name));
+            if(File.Exists(destination) && await HashAsync(destination,ct)!=hash) throw new IOException("目标文件名冲突，现有归档未被覆盖。");
+            var record=new ArchiveRecord(0,Path.GetFileName(path),path,destination,source.Id,classification.Category,Path.GetExtension(path),size,hash,DateTimeOffset.UtcNow,DateTimeOffset.UtcNow,modified,"Pending",classification.Note);
+            preparedId=await _store.PrepareAsync(record,temporary);
+            ct.ThrowIfCancellationRequested();
+            // The durable Pending row precedes the atomic same-volume rename, allowing crash recovery even if the source disappears.
+            PathPolicy.RejectLinks(destination);
+            if(File.Exists(destination)) File.Delete(temporary); else File.Move(temporary,destination,false);
+            await _store.CompleteAsync(preparedId.Value);
+            Changed?.Invoke(this,EventArgs.Empty);
+            Report($"已归档：{record.OriginalName} · 等待 {Math.Max(0,PendingCount-1)} 个");
+            return record with { Id=preparedId.Value,Status="Archived" };
+        }
+        finally
+        {
+            // Keep a prepared temporary file: recovery owns it after the journal is durable.
+            if(preparedId==null && File.Exists(temporary)) File.Delete(temporary);
+        }
+    }
+    public static async Task<string> HashAsync(string path,CancellationToken ct=default)
+    {
+        await using var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,1024*1024,FileOptions.Asynchronous|FileOptions.SequentialScan);
+        return Convert.ToHexString(await SHA256.HashDataAsync(stream,ct)).ToLowerInvariant();
+    }
+    public async Task RecoverAsync(CancellationToken ct=default)
+    {
+        foreach(var (record,temp) in await _store.PendingAsync())
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                // Only touch files in this engine's archive; old archive roots remain readable in the index.
+                if(!PathPolicy.IsWithin(record.ArchivePath,_root)) continue;
+                PathPolicy.RejectLinks(record.ArchivePath);
+                if(record.Status=="Deleting") { await _store.DeleteAsync(record.Id); continue; }
+                bool valid=File.Exists(record.ArchivePath) && new FileInfo(record.ArchivePath).Length==record.Size && await HashAsync(record.ArchivePath,ct)==record.ContentHash;
+                if(!valid && !File.Exists(record.ArchivePath) && temp!=null && PathPolicy.IsWithin(temp,_root) && File.Exists(temp))
+                {
+                    PathPolicy.RejectLinks(temp);
+                    if(new FileInfo(temp).Length==record.Size && await HashAsync(temp,ct)==record.ContentHash)
+                    { File.Move(temp,record.ArchivePath,false); valid=true; }
+                }
+                if(valid) await _store.CompleteAsync(record.Id);
+                else await _store.SetStatusAsync(record.Id,"Failed","上次归档中断；没有通过校验的完整副本，将在来源可用时重试。");
+            }
+            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { _log.Write("恢复归档失败",ex); await _store.SetStatusAsync(record.Id,"Failed","上次归档未恢复，请检查目标空间和权限。"); }
+        }
+        // Orphan staging files can only be produced by this app and are not valid archives.
+        foreach(var file in PathPolicy.EnumerateFiles(_root,ex=>_log.Write("清理临时副本失败",ex),ct))
+        { /* Normal enumeration excludes .partial; explicit cleanup below only visits trusted directory paths. */ }
+        var protectedTemps = (await _store.PendingAsync()).Where(p=>p.TemporaryPath!=null).Select(p=>p.TemporaryPath!).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        await CleanupTemporaryFilesAsync(_root,protectedTemps,ct);
+    }
+    private Task CleanupTemporaryFilesAsync(string directory,HashSet<string> protectedTemps,CancellationToken ct)
+    {
+        return Task.Run(() =>
+        {
+            var stack=new Stack<string>(); stack.Push(directory);
+            while(stack.Count>0)
+            {
+                ct.ThrowIfCancellationRequested(); var dir=stack.Pop();
+                try
+                {
+                    PathPolicy.RejectLinks(dir);
+                    foreach(var file in Directory.GetFiles(dir,".wfd-*.partial")) { if(protectedTemps.Contains(file)) continue; PathPolicy.RejectLinks(file); File.Delete(file); }
+                    foreach(var child in Directory.GetDirectories(dir)) if((File.GetAttributes(child)&FileAttributes.ReparsePoint)==0) stack.Push(child);
+                }
+                catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { _log.Write("清理遗留临时文件失败",ex); }
+            }
+        },ct);
+    }
+    public async ValueTask DisposeAsync()
+    {
+        _stop.Cancel(); foreach(var watcher in _watchers.Values) watcher.Dispose(); _watchers.Clear();
+        _queue.Writer.TryComplete();
+        foreach(var task in new[]{_worker,_periodic,_initialScan}.OfType<Task>()) try { await task; } catch(OperationCanceledException) {}
+        await _copyGate.WaitAsync(); _copyGate.Release();
+        _stop.Dispose(); _copyGate.Dispose(); _scanGate.Dispose();
+    }
+}
+
+
