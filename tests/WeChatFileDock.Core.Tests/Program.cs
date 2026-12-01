@@ -19,6 +19,9 @@ var tests=new List<(string Name,Func<Task> Run)>
     ("source failure does not stop later files",FailureIsolation),
     ("archive path nesting and links are rejected",PathSafety),
     ("bounded candidate discovery handles old/new layouts and accounts",Discovery),
+    ("linked discovery candidate does not hide valid sibling folders",DiscoveryFailureIsolation),
+    ("restored source clears obsolete failures without duplicate copies",RecoveredSourceClearsFailure),
+    ("source retries preserve other recoverable staged versions",SourceRetryPreservesStagedVersion),
     ("filters pagination and statistics return correct records",QueryAndStatistics),
     ("first-run opt-out does not skip offline new files on restart",BaselineRestart),
     ("crash during copy cleans uncommitted staging",()=>CrashRecovery("copy")),
@@ -174,6 +177,73 @@ static async Task QueryAndStatistics()
     Check((await f.Store.QueryAsync(new ArchiveQuery(Search:"amm",Category:FileCategory.Document,SourceId:"account"))).Count==1,"Filters wrong");
     Check((await f.Store.QueryAsync(new ArchiveQuery(Since:DateTimeOffset.UtcNow.AddDays(1)))).Count==0,"Time filter wrong");
     var stats=await f.Store.StatisticsAsync(); Check(stats.Count==3 && stats.TotalBytes==6,"Statistics wrong");
+}
+static async Task DiscoveryFailureIsolation()
+{
+    await using var f=await Fixture.Create();
+    string candidates=Path.Combine(f.Root,"discovery-isolation");
+    string linked=Path.Combine(candidates,"FileStorage","File");
+    string validSibling=Path.Combine(candidates,"FileStorage","Image");
+    string validAccount=Path.Combine(candidates,"another-account","msg","file");
+    Directory.CreateDirectory(validSibling); Directory.CreateDirectory(validAccount);
+    var start=new ProcessStartInfo("cmd.exe") { UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true };
+    start.ArgumentList.Add("/c"); start.ArgumentList.Add("mklink"); start.ArgumentList.Add("/J"); start.ArgumentList.Add(linked); start.ArgumentList.Add(f.Source);
+    using var child=Process.Start(start)!; await child.WaitForExitAsync();
+    Check(child.ExitCode==0,"Could not create isolated discovery junction");
+    try
+    {
+        var found=await new DiscoveryService().DiscoverAsync(new[]{candidates});
+        var paths=found.Select(s=>s.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Check(!paths.Contains(linked),"Discovery followed a linked candidate");
+        Check(paths.Contains(validSibling) && paths.Contains(validAccount),"One rejected candidate hid valid sibling folders or accounts");
+    }
+    finally { Directory.Delete(linked); }
+}
+static async Task RecoveredSourceClearsFailure()
+{
+    foreach(bool changedTimestamp in new[]{false,true})
+    {
+        await using var f=await Fixture.Create(new ArchiveOptions {StabilityInterval=TimeSpan.FromMilliseconds(5),StableSamples=1,RetryCount=1});
+        var path=await f.Write("returns.txt","same content");
+        var original=(await f.Engine.ArchiveFileAsync(path,"account"))!;
+        File.Delete(path); await f.Engine.ArchiveFileAsync(path,"account");
+        Check((await f.Store.StatisticsAsync()).FailedCount==1,"Missing source was not recorded as a failure");
+        await File.WriteAllTextAsync(path,"same content");
+        File.SetLastWriteTimeUtc(path,original.SourceModifiedAt.UtcDateTime.AddMinutes(changedTimestamp?1:0));
+        await f.Engine.ArchiveFileAsync(path,"account");
+        var rows=await f.Store.QueryAsync(); var stats=await f.Store.StatisticsAsync();
+        Check(rows.Count==1 && rows[0].Id==original.Id && rows[0].Status=="Archived","Recovered source retained a stale failure or created a duplicate record");
+        Check(stats.Count==1 && stats.FailedCount==0 && stats.TotalBytes==original.Size,"Recovered source still contributes to pending statistics");
+        Check(await File.ReadAllTextAsync(original.ArchivePath)=="same content","Recovery changed the archived content");
+    }
+}
+static async Task SourceRetryPreservesStagedVersion()
+{
+    foreach(var retry in new[]{"unchanged","same-content","new-content","failed-source"})
+    {
+        await using var f=await Fixture.Create(new ArchiveOptions {StabilityInterval=TimeSpan.FromMilliseconds(5),StableSamples=1,RetryCount=1});
+        var source=await f.Write("versions.txt","original A");
+        var original=(await f.Engine.ArchiveFileAsync(source,"account"))!;
+        string temp=Path.Combine(f.Archive,".wfd-staged-version.partial"),destination=Path.Combine(f.Archive,"blocked-version.txt");
+        await File.WriteAllTextAsync(temp,"recoverable B"); Directory.CreateDirectory(destination);
+        var staged=original with { Id=0,ArchivePath=destination,Size=new FileInfo(temp).Length,ContentHash=await ArchiveEngine.HashAsync(temp),SourceModifiedAt=original.SourceModifiedAt.AddMinutes(1),Status="Pending" };
+        long stagedId=await f.Store.PrepareAsync(staged,temp);
+        await f.Engine.RecoverAsync();
+        Check((await f.Store.PendingAsync()).Any(p=>p.Record.Id==stagedId && p.Record.Status=="Failed") && File.Exists(temp),"Fixture did not retain the blocked staged version");
+
+        if(retry=="new-content") await File.WriteAllTextAsync(source,"new version C");
+        if(retry is "same-content" or "new-content") File.SetLastWriteTimeUtc(source,original.SourceModifiedAt.UtcDateTime.AddMinutes(2));
+        if(retry=="failed-source") File.Delete(source);
+        await f.Engine.ArchiveFileAsync(source,"account");
+        Check((await f.Store.PendingAsync()).Any(p=>p.Record.Id==stagedId && p.TemporaryPath==temp),retry+" erased the recovery journal for another source version");
+        Check(File.Exists(temp),retry+" removed the durable staging file");
+
+        Directory.Delete(destination); await f.Engine.RecoverAsync();
+        var recovered=(await f.Store.QueryAsync()).Single(r=>r.Id==stagedId);
+        Check(recovered.Status=="Archived" && await File.ReadAllTextAsync(recovered.ArchivePath)=="recoverable B",retry+" lost the previously staged version during recovery");
+        Check(await File.ReadAllTextAsync(original.ArchivePath)=="original A","Recovery modified the original archived version");
+        Check((await f.Store.StatisticsAsync()).Count==(retry=="new-content"?3:2),"Recovered versions were duplicated or hidden");
+    }
 }
 static async Task BaselineRestart()
 {

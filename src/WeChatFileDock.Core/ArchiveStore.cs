@@ -74,9 +74,18 @@ public sealed class ArchiveStore
     internal Task<bool> HasUnchangedAsync(string sourceId, string path, long size, DateTimeOffset modified) => Run(async c =>
     {
         using var cmd = Command(c, "SELECT archive_path,status FROM records WHERE source_id=$sid AND source_path=$p AND size=$s AND modified_ticks=$m AND status IN ('Archived','Ignored','Skipped') ORDER BY id DESC LIMIT 1", ("$sid",sourceId),("$p",path),("$s",size),("$m",modified.UtcTicks));
-        using var r = await cmd.ExecuteReaderAsync();
-        if (!await r.ReadAsync()) return false;
-        return r.GetString(1) != "Archived" || File.Exists(r.GetString(0));
+        bool unchanged;
+        using (var r = await cmd.ExecuteReaderAsync())
+        {
+            if (!await r.ReadAsync()) return false;
+            unchanged = r.GetString(1) != "Archived" || File.Exists(r.GetString(0));
+        }
+        if (unchanged)
+        {
+            using var cleanup = Command(c, "DELETE FROM records WHERE source_id=$sid AND source_path=$p AND temp_path IS NULL AND status IN ('Failed','Missing','Retry')", ("$sid",sourceId),("$p",path));
+            await cleanup.ExecuteNonQueryAsync();
+        }
+        return unchanged;
     });
     internal Task<ArchiveRecord?> FindContentAsync(string sourceId, string path, string hash) => Run(async c =>
     {
@@ -85,8 +94,12 @@ public sealed class ArchiveStore
     });
     internal Task UpdateSignatureAsync(long id, long size, DateTimeOffset modified) => Run(async c =>
     {
-        using var cmd = Command(c, "UPDATE records SET size=$s,modified_ticks=$m WHERE id=$id", ("$s",size),("$m",modified.UtcTicks),("$id",id));
-        await cmd.ExecuteNonQueryAsync(); return true;
+        using var transaction = c.BeginTransaction();
+        using var cmd = Command(c, """
+            UPDATE records SET size=$s,modified_ticks=$m WHERE id=$id;
+            DELETE FROM records WHERE temp_path IS NULL AND status IN ('Failed','Missing','Retry') AND source_id=(SELECT source_id FROM records WHERE id=$id) AND source_path=(SELECT source_path FROM records WHERE id=$id);
+            """, ("$s",size),("$m",modified.UtcTicks),("$id",id)); cmd.Transaction = transaction;
+        await cmd.ExecuteNonQueryAsync(); await transaction.CommitAsync(); return true;
     });
     internal Task<long> PrepareAsync(ArchiveRecord record, string temporaryPath) => Run(async c =>
     {
@@ -104,14 +117,14 @@ public sealed class ArchiveStore
         using var transaction = c.BeginTransaction();
         using var cmd = Command(c, """
             UPDATE records SET status='Archived',temp_path=NULL WHERE id=$id;
-            DELETE FROM records WHERE status IN ('Failed','Missing','Retry') AND source_id=(SELECT source_id FROM records WHERE id=$id) AND source_path=(SELECT source_path FROM records WHERE id=$id);
+            DELETE FROM records WHERE temp_path IS NULL AND status IN ('Failed','Missing','Retry') AND source_id=(SELECT source_id FROM records WHERE id=$id) AND source_path=(SELECT source_path FROM records WHERE id=$id);
             """, ("$id",id)); cmd.Transaction = transaction;
         await cmd.ExecuteNonQueryAsync(); await transaction.CommitAsync(); return true;
     });
     internal Task RecordStateAsync(string sourceId, string path, string status, string? note, long size = 0, DateTimeOffset? modified = null) => Run(async c =>
     {
         using var cmd = Command(c, """
-            DELETE FROM records WHERE source_id=$sid AND source_path=$src AND status IN ('Failed','Skipped');
+            DELETE FROM records WHERE source_id=$sid AND source_path=$src AND temp_path IS NULL AND status IN ('Failed','Skipped');
             INSERT INTO records(original_name,source_path,archive_path,source_id,category,extension,size,hash,discovered_ticks,archived_ticks,modified_ticks,status,note)
             VALUES($name,$src,'',$sid,5,$ext,$size,'',$now,0,$mod,$status,$note);
             """, ("$sid",sourceId),("$src",path),("$name",Path.GetFileName(path)),("$ext",Path.GetExtension(path)),("$size",size),
