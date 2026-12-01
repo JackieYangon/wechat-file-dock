@@ -171,9 +171,9 @@ public sealed class ArchiveEngine : IAsyncDisposable
         catch(Exception ex) { UpdateSourceWarning(unavailable,accessFailures,baselinePending,false); _log.Write("扫描失败",ex); Report("扫描未完成，请检查来源权限并重试。"); }
         finally { lock(_scanStateLock) if(ReferenceEquals(_activeScan,linked)) _activeScan=null; ReportProgress(new(count,null,false)); _scanGate.Release(); }
     }
-    private void Enqueue(string path,string sourceId)
+    private void Enqueue(string path,string sourceId,bool? isDirectory=null)
     {
-        if(PathPolicy.IsTemporaryOrThumbnail(path)) return;
+        if(PathPolicy.IsTemporaryOrThumbnail(path,isDirectory ?? Directory.Exists(path))) return;
         lock(_queueLock)
         {
             if(_pending.ContainsKey(path)) { _pending[path]=true; return; }
@@ -183,7 +183,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
     }
     private async Task EnqueueAsync(string path,string sourceId,CancellationToken ct)
     {
-        if(PathPolicy.IsTemporaryOrThumbnail(path)) return;
+        if(PathPolicy.IsTemporaryOrThumbnail(path,isDirectory:false)) return;
         lock(_queueLock)
         {
             if(_pending.ContainsKey(path)) { _pending[path]=true; return; }
@@ -242,7 +242,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
                 {
                     if(Directory.Exists(item.Path))
                     {
-                        foreach(var file in PathPolicy.EnumerateFiles(item.Path,ex=>_log.Write("导入移动目录失败",ex),_stop.Token)) Enqueue(file,item.SourceId);
+                        foreach(var file in PathPolicy.EnumerateFiles(item.Path,ex=>_log.Write("导入移动目录失败",ex),_stop.Token)) Enqueue(file,item.SourceId,isDirectory:false);
                     }
                     else await ArchiveFileAsync(item.Path,item.SourceId,_stop.Token);
                 }
@@ -263,7 +263,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
         using var linked=CancellationTokenSource.CreateLinkedTokenSource(token,_stop.Token); var ct=linked.Token;
         sourcePath=Path.GetFullPath(sourcePath);
         var source=_sources.FirstOrDefault(s=>s.Id==sourceId && PathPolicy.IsWithin(sourcePath,s.Path)) ?? throw new ArgumentException("文件不在已选择的来源目录内。");
-        if(PathPolicy.IsTemporaryOrThumbnail(sourcePath)) return null;
+        if(PathPolicy.IsTemporaryOrThumbnail(sourcePath,isDirectory:false)) return null;
         await _copyGate.WaitAsync(ct);
         try
         {

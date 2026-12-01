@@ -35,6 +35,9 @@ var tests=new List<(string Name,Func<Task> Run)>
     ("failed final rename preserves recoverable staged data",RecoveryFailurePreservesTemp),
     ("zero-length document and Unicode filenames round trip",UnicodeAndEmpty),
     ("thumbnail and temporary files are excluded",ExcludedFiles),
+    ("thumbnail suffixes preserve ordinary documents and exclude known cache files",ThumbnailFilterRegression.DirectDocuments),
+    ("initial scans and rescans retain ordinary directories with thumbnail or temporary suffixes",ThumbnailFilterRegression.InitialScanAndRescan),
+    ("moved ordinary directories archive through watcher events without a rescan",ThumbnailFilterRegression.DirectoryArrival),
     ("shared physical copy deletion ignores all references",SharedCopyDeletion),
     ("ASCII case-equivalent archive paths share deletion and byte accounting",()=>CaseEquivalentArchivePaths("Shared.txt","shared.txt")),
     ("non-ASCII case-equivalent archive paths share deletion and byte accounting",()=>CaseEquivalentArchivePaths("Ä.txt","ä.txt")),
@@ -51,6 +54,8 @@ var tests=new List<(string Name,Func<Task> Run)>
     ("missing archived file is reported accurately",MissingArchive),
     ("overlapping sources and drive-root ancestry are rejected",SourceOverlap),
 };
+if(OperatingSystem.IsWindows()) tests.Insert(0,("WAL opens with a mapped SHM file and retains original table data",SqliteShmRegression.Run));
+else Console.WriteLine("SKIP mapped SHM regression: Windows VFS required (not counted as passed).");
 int failures=0;
 foreach(var (name,run) in tests)
 {

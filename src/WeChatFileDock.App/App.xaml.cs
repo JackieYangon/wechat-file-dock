@@ -158,10 +158,21 @@ public partial class App : Application
             if (module is null || !Path.GetFullPath(module.FileName).StartsWith(appDirectory, StringComparison.OrdinalIgnoreCase))
                 throw new IOException($"The runtime module {name} was not loaded from this application directory.");
         }
+        string sqliteVersion, sqliteSourceId;
+        using (var nativeProbe = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:"))
+        {
+            nativeProbe.Open();
+            using var command = nativeProbe.CreateCommand();
+            command.CommandText = "SELECT sqlite_version(), sqlite_source_id()";
+            using var reader = command.ExecuteReader();
+            if (!reader.Read()) throw new IOException("Could not identify the packaged SQLite runtime.");
+            sqliteVersion = reader.GetString(0); sqliteSourceId = reader.GetString(1);
+        }
+        if (sqliteVersion != "3.54.1") throw new IOException($"Unexpected packaged SQLite runtime: {sqliteVersion}.");
         var discovered = await new WeChatFileDock.Core.DiscoveryService().DiscoverAsync();
         var result = new { WinUiInitialized = true, ViewsCreated = true, ArchiveSurvivesSourceDeletion = true, StorageItemsRoundTrip = true,
             LibraryRowsLoaded = true, RefreshGuardVerified = true, HiddenWindowMonitoring = true, MinimizedWindowRestored = true,
-            DuplicateInstanceActivated = true, LocalRuntimeModulesVerified = true, DiscoveredCandidateCount = discovered.Count,
+            DuplicateInstanceActivated = true, LocalRuntimeModulesVerified = true, SQLiteVersion = sqliteVersion, SQLiteSourceId = sqliteSourceId, DiscoveredCandidateCount = discovered.Count,
             TrayRegistered = _tray!.IsRegistered, Interactive = Environment.UserInteractive, VisualOrCrossProcessDragTested = false };
         await File.WriteAllTextAsync(Path.Combine(SettingsStore.DataDirectory, "smoke-result.json"), System.Text.Json.JsonSerializer.Serialize(result, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
         await ExitAsync();

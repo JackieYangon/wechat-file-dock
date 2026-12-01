@@ -40,14 +40,21 @@ public static class PathPolicy
         string result = new(value.Select(c => invalid.Contains(c) ? '_' : c).ToArray());
         return string.IsNullOrWhiteSpace(result.Trim('.',' ')) ? "file" : result.TrimEnd('.', ' ');
     }
-    public static bool IsTemporaryOrThumbnail(string path)
+    public static bool IsTemporaryOrThumbnail(string path) => IsTemporaryOrThumbnail(path, Directory.Exists(path));
+    public static bool IsTemporaryOrThumbnail(string path, bool isDirectory)
     {
+        if (path.Split(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar)
+            .Any(s => s.Equals("Thumb", StringComparison.OrdinalIgnoreCase) || s.Equals("Thumbnails", StringComparison.OrdinalIgnoreCase) || s.Equals("Cache", StringComparison.OrdinalIgnoreCase))) return true;
+        // Ordinary directories can have file-looking names. Only known cache
+        // directories are pruned; file suffix rules must not hide their contents.
+        if (isDirectory) return false;
         string ext = System.IO.Path.GetExtension(path).ToLowerInvariant();
         if (new[] { ".tmp", ".temp", ".part", ".partial", ".crdownload", ".download", ".db", ".db-wal", ".db-shm", ".ini", ".log" }.Contains(ext)) return true;
         string name = System.IO.Path.GetFileNameWithoutExtension(path);
-        if (name.EndsWith("_thumb", StringComparison.OrdinalIgnoreCase) || name.EndsWith("_t", StringComparison.OrdinalIgnoreCase)) return true;
-        return path.Split(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar)
-            .Any(s => s.Equals("Thumb", StringComparison.OrdinalIgnoreCase) || s.Equals("Thumbnails", StringComparison.OrdinalIgnoreCase) || s.Equals("Cache", StringComparison.OrdinalIgnoreCase));
+        // Keep the thumbnail heuristic for images and WeChat image-cache DAT
+        // files, without silently dropping documents with the same name suffix.
+        bool imageOrCache = ext is ".jpg" or ".jpeg" or ".png" or ".gif" or ".bmp" or ".webp" or ".tif" or ".tiff" or ".heic" or ".heif" or ".avif" or ".dat";
+        return imageOrCache && (name.EndsWith("_thumb", StringComparison.OrdinalIgnoreCase) || name.EndsWith("_t", StringComparison.OrdinalIgnoreCase));
     }
     public static IEnumerable<string> EnumerateFiles(string root, Action<Exception>? onError = null, CancellationToken token = default)
     {
@@ -69,8 +76,9 @@ public static class PathPolicy
                 FileAttributes attributes;
                 try { attributes = File.GetAttributes(entry); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { onError?.Invoke(ex); continue; }
-                if ((attributes & FileAttributes.ReparsePoint) != 0 || IsTemporaryOrThumbnail(entry)) continue;
-                if ((attributes & FileAttributes.Directory) != 0) pending.Push(entry); else yield return entry;
+                bool isDirectory = (attributes & FileAttributes.Directory) != 0;
+                if ((attributes & FileAttributes.ReparsePoint) != 0 || IsTemporaryOrThumbnail(entry, isDirectory)) continue;
+                if (isDirectory) pending.Push(entry); else yield return entry;
             }
         }
     }
