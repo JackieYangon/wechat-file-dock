@@ -38,10 +38,14 @@ public static class SettingsStore
     public static DockSettings Load()
     {
         Directory.CreateDirectory(DataDirectory);
-        if (!File.Exists(SettingsPath)) return new();
+        string contents;
+        // File.Exists hides access errors. A temporarily locked/unreadable profile must
+        // stop startup, otherwise a later window-position save could overwrite it.
+        try { contents = File.ReadAllText(SettingsPath); }
+        catch (FileNotFoundException) { return new(); }
         try
         {
-            var settings = JsonSerializer.Deserialize<DockSettings>(File.ReadAllText(SettingsPath)) ?? new();
+            var settings = JsonSerializer.Deserialize<DockSettings>(contents) ?? throw new JsonException("Settings must be an object.");
             if (string.IsNullOrWhiteSpace(settings.ArchiveRoot) || !Path.IsPathRooted(settings.ArchiveRoot) || settings.Sources is null || settings.Categories is null)
                 throw new JsonException("Invalid settings structure.");
             settings.ArchiveRoot = Path.GetFullPath(settings.ArchiveRoot);
@@ -50,12 +54,19 @@ public static class SettingsStore
             settings.Width = Math.Clamp(settings.Width, 320, 1600); settings.Height = Math.Clamp(settings.Height, 360, 1600);
             settings.Transparency = Math.Clamp(settings.Transparency, 0, 100);
             settings.Categories = settings.Categories.Where(c => Enum.IsDefined(c)).Distinct().ToList();
+            if (settings.SetupComplete && (settings.Categories.Count == 0 || !settings.Sources.Any(source => source.Enabled)))
+                throw new JsonException("Completed settings require an enabled source and a supported file category.");
             return settings;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is JsonException or ArgumentException or NotSupportedException or PathTooLongException)
         {
-            Diagnostics.Write("Settings could not be read; original preserved", ex);
-            try { File.Copy(SettingsPath, SettingsPath + ".invalid-" + Guid.NewGuid().ToString("N"), false); } catch (Exception backupError) { Diagnostics.Write("Settings backup failed; original retained", backupError); }
+            // Do not publish defaults unless the invalid original has been preserved.
+            // A failed backup propagates to the startup error path, which cannot save
+            // window placement because AppServices/DockWindow have not been created.
+            var backup = SettingsPath + ".invalid-" + Guid.NewGuid().ToString("N");
+            try { File.Copy(SettingsPath, backup, false); }
+            catch (Exception backupError) { Diagnostics.Write("Settings backup failed; startup aborted to preserve the original", backupError); throw; }
+            Diagnostics.Write("Invalid settings backed up; first-run configuration restored", ex);
             return new();
         }
     }

@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 using WeChatFileDock.App.Services;
 using WeChatFileDock.Core;
 
@@ -29,7 +31,8 @@ internal static class Program
         Directory.CreateDirectory(fixtureRoot);
         try
         {
-            foreach (var name in new[] { "readonly-save", "engine-start", "paused-rollback", "first-setup", "status-state" })
+            foreach (var name in new[] { "readonly-save", "engine-start", "paused-rollback", "first-setup", "status-state",
+                "invalid-settings", "locked-settings", "offline-settings", "missing-settings", "source-identity" })
             {
                 var directory = Path.Combine(fixtureRoot, name);
                 Directory.CreateDirectory(directory);
@@ -60,7 +63,7 @@ internal static class Program
                 Require(child.ExitCode == 0, name + " child failed with exit " + child.ExitCode);
                 Console.WriteLine("PASS " + name);
             }
-            Console.WriteLine("PASS 5 isolated service scenarios; real settings files, SQLite and filesystem watchers.");
+            Console.WriteLine("PASS 10 isolated service scenarios; real settings files, SQLite and filesystem watchers.");
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine("FAIL " + ex); return 1; }
@@ -91,6 +94,11 @@ internal static class Program
                 case "paused-rollback": await EngineStartupFailureAsync(root, paused: true); break;
                 case "first-setup": await FirstSetupFailureAsync(root); break;
                 case "status-state": await PersistentStatusAsync(root); break;
+                case "invalid-settings": await InvalidSettingsAsync(root); break;
+                case "locked-settings": await LockedSettingsAsync(root); break;
+                case "offline-settings": await OfflineSettingsAsync(root); break;
+                case "missing-settings": MissingSettings(); break;
+                case "source-identity": await SourceIdentityReAddAsync(root); break;
                 default: throw new ArgumentException("Unknown isolated test case.");
             }
             return 0;
@@ -102,6 +110,72 @@ internal static class Program
             if (File.Exists(SettingsStore.SettingsPath))
                 File.SetAttributes(SettingsStore.SettingsPath, File.GetAttributes(SettingsStore.SettingsPath) & ~FileAttributes.ReadOnly);
         }
+    }
+
+    private static async Task SourceIdentityReAddAsync(string root)
+    {
+        var source = Path.Combine(root, "Candidates", "account-one", "FileStorage", "File");
+        Directory.CreateDirectory(source);
+        var legacyId = "account-one-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source.ToUpperInvariant())))[..8].ToLowerInvariant();
+        var original = new DockSettings
+        {
+            SetupComplete = true, ImportExisting = true, ArchiveRoot = Path.Combine(root, "original-archive"),
+            Sources = [new SourceFolder(legacyId, source, "Legacy automatic discovery fixture")]
+        };
+        var ignored = Path.Combine(source, "user-deleted.txt");
+        var store = new ArchiveStore(Path.Combine(root, "index.sqlite"));
+        await store.InitializeAsync();
+        await using (var legacyEngine = new ArchiveEngine(store, original.ArchiveRoot, original.Sources,
+            options: new ArchiveOptions { StabilityInterval = TimeSpan.FromMilliseconds(5), StableSamples = 1, RetryCount = 1 }))
+        {
+            legacyEngine.Pause();
+            await legacyEngine.StartAsync();
+            await File.WriteAllTextAsync(ignored, "This user-deleted source must stay ignored.");
+            var record = await legacyEngine.ArchiveFileAsync(ignored, legacyId) ?? throw new InvalidOperationException("Legacy archive fixture failed.");
+            await store.DeleteAsync(record.Id);
+        }
+        SettingsStore.Save(original);
+
+        await using var services = new AppServices();
+        await services.InitializeAsync();
+        var activeEngine = services.Engine;
+        var stableId = services.Settings.Sources.Single().Id;
+        Require(stableId == legacyId, "Initialization discarded the existing source identity.");
+        var manual = new DockSettings
+        {
+            SetupComplete = true, ImportExisting = true, ArchiveRoot = original.ArchiveRoot,
+            Sources = [new SourceFolder(SourceIdentity.FromPath(source), source, "Manual re-add fixture")]
+        };
+        File.SetAttributes(SettingsStore.SettingsPath, File.GetAttributes(SettingsStore.SettingsPath) | FileAttributes.ReadOnly);
+        try
+        {
+            await ExpectIoFailureAsync(() => services.ApplyAsync(manual));
+            Require(ReferenceEquals(activeEngine, services.Engine) && services.Engine?.IsRunning == true,
+                "Source identity resolution stopped the active engine when saving failed.");
+            Require(await services.Engine!.ArchiveFileAsync(ignored, stableId) is null,
+                "Resolving a failed settings change invalidated the running engine's ignore identity.");
+            await AssertWatchingAsync(services, services.Settings, "after-identity-save-failure.txt");
+        }
+        finally
+        {
+            File.SetAttributes(SettingsStore.SettingsPath, File.GetAttributes(SettingsStore.SettingsPath) & ~FileAttributes.ReadOnly);
+        }
+
+        // Save another source so the original folder really disappears from settings,
+        // then select that original path manually, with the old picker-style hash ID.
+        await services.ApplyAsync(CreateSettings(root, "other"));
+        manual.Sources = [new SourceFolder(SourceIdentity.FromPath(source), source + Path.DirectorySeparatorChar, "Manual re-add fixture")];
+        await services.ApplyAsync(manual);
+        Require(services.Settings.Sources.Single().Id == stableId && SettingsStore.Load().Sources.Single().Id == stableId,
+            "Removing and re-adding the same folder changed the live or persisted identity.");
+        Require(await services.Engine!.ArchiveFileAsync(ignored, stableId) is null,
+            "Manual re-add resurrected a user-deleted file.");
+        await AssertWatchingAsync(services, services.Settings, "after-manual-readd.txt");
+        var stats = await services.Store.StatisticsAsync();
+        Require(stats.Count == 2 && stats.IgnoredCount == 1,
+            "Source re-add duplicated historical archives or lost the user's ignore marker.");
+        Require((await services.Store.QueryAsync(new ArchiveQuery(Search: "user-deleted.txt"))).Count == 0,
+            "The user-deleted file became visible again without explicit reimport.");
     }
 
     private static async Task ReadOnlySaveAsync(string root)
@@ -229,6 +303,83 @@ internal static class Program
         Require(!services.Status.Contains("暂停") && !services.Status.Contains("不可用") && services.Status.Contains("已恢复归档"),
             "Resuming a healthy source retained an old warning or pause message.");
         Console.WriteLine("RECOVERED_FINAL " + services.Status);
+    }
+
+    private static async Task InvalidSettingsAsync(string root)
+    {
+        var variants = new List<(string Name, string Json)> { ("malformed", "{"), ("null", "null") };
+        foreach (var name in new[] { "invalid-category", "empty-categories", "empty-sources", "disabled-sources" })
+        {
+            var settings = CreateSettings(root, name);
+            switch (name)
+            {
+                case "invalid-category": settings.Categories = [(FileCategory)999]; break;
+                case "empty-categories": settings.Categories = []; break;
+                case "empty-sources": settings.Sources = []; break;
+                case "disabled-sources": settings.Sources = settings.Sources.Select(source => source with { Enabled = false }).ToList(); break;
+            }
+            variants.Add((name, System.Text.Json.JsonSerializer.Serialize(settings)));
+        }
+        foreach (var (name, json) in variants)
+        {
+            var original = System.Text.Encoding.UTF8.GetBytes(json);
+            await File.WriteAllBytesAsync(SettingsStore.SettingsPath, original);
+            var before = Directory.GetFiles(root, "settings.json.invalid-*").ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var recovered = SettingsStore.Load();
+            Require(!recovered.SetupComplete && recovered.Sources.Count == 0 && recovered.Categories.Count > 0,
+                name + " was accepted as a completed configuration.");
+            var backup = Directory.GetFiles(root, "settings.json.invalid-*").Single(path => !before.Contains(path));
+            var backupBytes = await File.ReadAllBytesAsync(backup);
+            var sourceBytes = await File.ReadAllBytesAsync(SettingsStore.SettingsPath);
+            Require(original.SequenceEqual(backupBytes), name + " backup changed the original bytes.");
+            Require(original.SequenceEqual(sourceBytes), name + " recovery overwrote the source settings.");
+        }
+    }
+
+    private static async Task LockedSettingsAsync(string root)
+    {
+        var settings = CreateSettings(root, "read-lock");
+        SettingsStore.Save(settings);
+        var original = await File.ReadAllBytesAsync(SettingsStore.SettingsPath);
+        using (var locked = new FileStream(SettingsStore.SettingsPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var threw = false;
+            try { SettingsStore.Load(); }
+            catch (IOException) { threw = true; }
+            Require(threw, "A temporarily unreadable profile returned defaults that could overwrite the valid configuration.");
+        }
+        var afterFailure = await File.ReadAllBytesAsync(SettingsStore.SettingsPath);
+        Require(original.SequenceEqual(afterFailure), "Reading failure changed the original settings.");
+        Require(!Directory.GetFiles(root, "settings.json.invalid-*").Any(), "A read lock was incorrectly treated as corrupt settings.");
+        var loaded = SettingsStore.Load();
+        Require(loaded.SetupComplete && loaded.ArchiveRoot == settings.ArchiveRoot, "Valid settings did not load after the lock was released.");
+    }
+
+    private static Task OfflineSettingsAsync(string root)
+    {
+        var settings = new DockSettings
+        {
+            SetupComplete = true, ArchiveRoot = Path.Combine(root, "offline-archive"),
+            Sources = [new SourceFolder("offline", Path.Combine(root, "not-mounted-source"), "isolated unavailable source")],
+            Categories = [FileCategory.Document, (FileCategory)999]
+        };
+        SettingsStore.Save(settings);
+        Require(!Directory.Exists(settings.Sources[0].Path), "Offline fixture unexpectedly exists.");
+        var loaded = SettingsStore.Load();
+        Require(loaded.SetupComplete && loaded.Sources.Single().Enabled && loaded.Categories.SequenceEqual(new[] { FileCategory.Document }),
+            "An unavailable but valid source, or one valid category among unknown values, was rejected.");
+        File.WriteAllText(SettingsStore.SettingsPath, System.Text.Json.JsonSerializer.Serialize(settings), new System.Text.UTF8Encoding(true));
+        Require(SettingsStore.Load().SetupComplete, "A valid UTF-8 BOM configuration was rejected.");
+        Require(!Directory.GetFiles(root, "settings.json.invalid-*").Any(), "Offline settings were backed up as corrupt.");
+        return Task.CompletedTask;
+    }
+
+    private static void MissingSettings()
+    {
+        Require(!File.Exists(SettingsStore.SettingsPath), "First-run fixture is not fresh.");
+        var settings = SettingsStore.Load();
+        Require(!settings.SetupComplete && settings.Sources.Count == 0 && settings.Categories.Count > 0, "First-run defaults changed.");
+        Require(!File.Exists(SettingsStore.SettingsPath), "Loading first-run defaults unexpectedly persisted a configuration.");
     }
 
     private static DockSettings CreateSettings(string root, string name)
