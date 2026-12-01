@@ -74,6 +74,12 @@ public partial class App : Application
     private async Task SmokeTestAsync()
     {
         if (!Environment.GetCommandLineArgs().Contains("--data-dir")) throw new InvalidOperationException("Smoke testing requires an explicit isolated --data-dir.");
+        if (Environment.GetCommandLineArgs().Contains("--placement-probe"))
+        {
+            await Testing.PlacementPersistenceProbe.RunAsync(_services!, _dock!);
+            await ExitAsync();
+            return;
+        }
         ShowManager(); ShowSettings();
         var source = Path.Combine(SettingsStore.DataDirectory, "SmokeSource");
         Directory.CreateDirectory(source);

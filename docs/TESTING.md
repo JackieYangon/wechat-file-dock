@@ -51,6 +51,23 @@ v0.1.3 更新原生 SQLite 后另运行 256 MiB 真实复制中断测试：观�
 
 ## 自动化归档测试
 
+### v0.1.4 开发中的窗口位置回归
+
+使用独立 `--data-dir` 与 `--smoke-test --placement-probe` 运行应用内部探针，保留主窗口并创建两个额外的测试窗口。先通过隐藏保存 P0=(32,32,400×500 DIP)，再移动、缩放到 P1=(104,104,460×560 DIP)。修复前，直接 `Window.Close()` 销毁 HWND，但磁盘配置仍为 P0；向另一个自身窗口发送 `WM_CLOSE` 会取消关闭、隐藏并保存 P1。修复后两条路径均保存 P1，Session 1 进程退出 0。
+
+探针的永久通过条件检查保存结果、销毁或隐藏行为；事件计数仅用于诊断。输出中 `DefaultSmokeExecuted=false`、`MouseOrMultiMonitorTested=false`、`VisualOrCrossProcessDragTested=false`，不能把它算作默认完整自检或鼠标验收。本轮仅编译 App，引用冻结的 v0.1.3 Core，Core DLL 哈希前后保持不变；完整新 Core 集成应单独验证。
+
+在普通用户交互桌面，可对新的数据目录执行：
+
+```powershell
+$probeData = Join-Path $env:TEMP ('WeChatFileDock-placement-' + [Guid]::NewGuid().ToString('N'))
+$probe = Start-Process -FilePath '<开发构建目录>\WeChatFileDock.exe' -ArgumentList @('--smoke-test', '--placement-probe', '--data-dir', ('"' + $probeData + '"')) -PassThru -Wait
+$probe.ExitCode
+Get-Content -LiteralPath (Join-Path $probeData 'smoke-result.json') -Raw
+```
+
+### 归档、服务与原生测试命令
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/test.ps1
 ```

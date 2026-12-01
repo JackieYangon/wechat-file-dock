@@ -24,7 +24,9 @@ public sealed partial class DockWindow : Window
         _displayWatcher = WindowPlacementHelper.WatchDisplayChanges(this);
         ApplyAppearance();
         AppWindow.Closing += (_, e) => { SavePosition(); if (!AllowClose) { e.Cancel = true; HideDock(); } };
-        Closed += (_, _) => { _acrylic.Dispose(); _displayWatcher.Dispose(); };
+        // Window.Close() raises Closed without AppWindow.Closing. Capture while
+        // the HWND still exists so a tray exit retains the latest placement too.
+        Closed += (_, _) => { SavePosition(); _acrylic.Dispose(); _displayWatcher.Dispose(); };
     }
     public void PreviewTransparency(double value) => _acrylic.SetTransparency(value);
     public void ApplyAppearance()
@@ -37,9 +39,13 @@ public sealed partial class DockWindow : Window
     public void HideDock() { if (Library.IsDragging) return; SavePosition(); AppWindow.Hide(); }
     private void SavePosition()
     {
-        var b = WindowPlacementHelper.Capture(this);
-        _services.Settings.X = b.X; _services.Settings.Y = b.Y; _services.Settings.Width = b.WidthDip; _services.Settings.Height = b.HeightDip;
-        try { SettingsStore.Save(_services.Settings); } catch (Exception ex) { Diagnostics.Write("Save placement failed", ex); }
+        try
+        {
+            var b = WindowPlacementHelper.Capture(this);
+            _services.Settings.X = b.X; _services.Settings.Y = b.Y; _services.Settings.Width = b.WidthDip; _services.Settings.Height = b.HeightDip;
+            SettingsStore.Save(_services.Settings);
+        }
+        catch (Exception ex) { Diagnostics.Write("Save placement failed", ex); }
     }
     private void PinClicked(object sender, RoutedEventArgs e) { _services.Settings.AlwaysOnTop = PinButton.IsChecked == true; ApplyAppearance(); SavePosition(); }
     private void HideClicked(object sender, RoutedEventArgs e) => HideDock();
