@@ -176,16 +176,35 @@ public sealed class ArchiveStore
         using var cmd = Command(c,"INSERT OR IGNORE INTO baseline_sources(id,path) SELECT $id,$p WHERE NOT EXISTS(SELECT 1 FROM baseline_sources WHERE id=$id AND path=$p COLLATE WFD_PATH)",("$id",source.Id),("$p",PathPolicy.Normalize(source.Path)));
         await cmd.ExecuteNonQueryAsync(); return true;
     });
-    internal Task<bool> HasUnchangedAsync(string sourceId, string path, long size, DateTimeOffset modified) => Run(async c =>
+    internal Task<bool> HasUnchangedAsync(string sourceId, string path, long size, DateTimeOffset modified,
+        bool verifyContent=false,bool changedSinceBaseline=false) => Run(async c =>
     {
         // A deleted task that never produced a copy has no reliable content signature.
         // Its explicit ignore applies to the source path until the user requests reimport.
-        using var cmd = Command(c, "SELECT archive_path,status FROM records WHERE source_id=$sid AND source_path=$p COLLATE WFD_PATH AND ((status='Ignored' AND archive_path='' AND hash='') OR (size=$s AND modified_ticks=$m AND status IN ('Archived','Ignored','Skipped'))) ORDER BY id DESC LIMIT 1", ("$sid",sourceId),("$p",path),("$s",size),("$m",modified.UtcTicks));
+        using var cmd = Command(c, """
+            SELECT archive_path,status,hash,
+              EXISTS(SELECT 1 FROM records WHERE source_id=$sid AND source_path=$p COLLATE WFD_PATH
+                AND temp_path IS NULL AND status IN ('Failed','Retry'))
+            FROM records WHERE source_id=$sid AND source_path=$p COLLATE WFD_PATH
+              AND ((status='Ignored' AND archive_path='' AND hash='')
+                OR (size=$s AND modified_ticks=$m AND status IN ('Archived','Ignored','Skipped')))
+            ORDER BY (status='Ignored' AND archive_path='' AND hash='') DESC,id DESC LIMIT 1
+            """, ("$sid",sourceId),("$p",path),("$s",size),("$m",modified.UtcTicks));
         bool unchanged;
         using (var r = await cmd.ExecuteReaderAsync())
         {
             if (!await r.ReadAsync()) return false;
-            unchanged = r.GetString(1) != "Archived" || File.Exists(r.GetString(0));
+            string archivePath=r.GetString(0),status=r.GetString(1),hash=r.GetString(2);
+            bool pathIgnored=status=="Ignored" && archivePath.Length==0 && hash.Length==0;
+            if(!pathIgnored)
+            {
+                // A failed event review must survive restart: an older matching signature
+                // cannot erase the failure before the source content has been checked.
+                if(r.GetInt64(3)!=0) return false;
+                if(verifyContent && (status=="Archived" || (status=="Ignored" && hash.Length>0))) return false;
+                if(changedSinceBaseline && status=="Skipped") return false;
+            }
+            unchanged = status != "Archived" || File.Exists(archivePath);
         }
         if (unchanged)
         {
