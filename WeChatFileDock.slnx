@@ -1,0 +1,11 @@
+<Solution>
+  <Configurations><Platform Name="x64" /></Configurations>
+  <Folder Name="/src/">
+    <Project Path="src/WeChatFileDock.Core/WeChatFileDock.Core.csproj" />
+    <Project Path="src/WeChatFileDock.App/WeChatFileDock.App.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/WeChatFileDock.Core.Tests/WeChatFileDock.Core.Tests.csproj" />
+    <Project Path="tests/WeChatFileDock.Native.Tests/WeChatFileDock.Native.Tests.csproj" />
+  </Folder>
+</Solution>

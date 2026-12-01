@@ -1,15 +1,18 @@
 ﻿using System.Runtime.InteropServices;
 using WeChatFileDock.App.Native;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Storage;
 
 namespace WeChatFileDock.Native.Tests;
 
 /// <summary>
 /// A real hidden Win32 window exercises subclass lifetime and callback routing.
 /// Session 0 has no Explorer: registration is explicitly NOT counted as a successful GUI test.
-/// The tray service is linked directly; the App build compiles the WinUI-specific Native services.
+/// The tray and storage-item services are linked directly; the App build compiles WinUI-specific services.
 /// </summary>
 internal static class Program
 {
+    private static int _assertions;
     [STAThread]
     private static int Main()
     {
@@ -64,7 +67,8 @@ internal static class Program
                     Require(Native.Shell_NotifyIconGetRect(ref id, out _) != 0, "Tray icon removed after disposal");
                 }
             }
-            Console.WriteLine("PASS Native service smoke tests; Acrylic presentation and cross-process file drag remain manual checks.");
+            TestStorageItemsAsync().GetAwaiter().GetResult();
+            Console.WriteLine($"PASS {_assertions} assertions; Acrylic presentation and cross-process file drag remain manual checks.");
             return 0;
         }
         catch (Exception ex)
@@ -78,9 +82,43 @@ internal static class Program
         }
     }
 
+    private static async Task TestStorageItemsAsync()
+    {
+        // Only synthetic files are used. The package is inspected in-process: no clipboard write,
+        // target app launch, drag simulation, or message send occurs in this test.
+        var directory = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "wechat-file-dock-storage-test-" + Guid.NewGuid().ToString("N")));
+        Directory.CreateDirectory(directory);
+        var first = Path.Combine(directory, "项目计划 第一版.txt");
+        var second = Path.Combine(directory, "会议记录 with spaces.txt");
+        try
+        {
+            await File.WriteAllTextAsync(first, "Synthetic archive fixture one.");
+            await File.WriteAllTextAsync(second, "Synthetic archive fixture two.");
+            var package = new DataPackage();
+            await FileInteractionService.PopulatePackageAsync(package, [first, second, first]);
+            Require(package.RequestedOperation == DataPackageOperation.Copy, "File package requests Copy rather than Move");
+            var view = package.GetView();
+            Require(view.Contains(StandardDataFormats.StorageItems), "Native package exposes StorageItems format");
+            var items = await view.GetStorageItemsAsync();
+            Require(items.Count == 2 && items.All(item => item is StorageFile), "Duplicate paths deduplicate into two real StorageFile objects");
+            var paths = items.Select(item => Path.GetFullPath(item.Path)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            Require(paths.SetEquals([first, second]), "Chinese filenames and spaces survive the native StorageItems roundtrip");
+            Require(File.Exists(first) && File.Exists(second), "Preparing file transfer leaves both archive fixtures in place");
+            GC.KeepAlive(package);
+        }
+        finally
+        {
+            // Delete only the two exact fixture names, then remove the now-empty directory.
+            // No recursive cleanup can cross into unrelated temp data.
+            File.Delete(first);
+            File.Delete(second);
+            Directory.Delete(directory);
+        }
+    }
     private static void Require(bool condition, string name)
     {
         if (!condition) throw new InvalidOperationException(name);
+        _assertions++;
         Console.WriteLine("PASS " + name);
     }
 
@@ -104,5 +142,7 @@ internal static class Program
         internal static extern int Shell_NotifyIconGetRect(ref IconId identifier, out Rectangle rectangle);
     }
 }
+
+
 
 

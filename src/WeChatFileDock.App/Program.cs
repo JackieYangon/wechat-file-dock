@@ -7,6 +7,7 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (!ValidateArguments(args)) return 1;
         try
         {
             Diagnostics.Write($"Process entered; interactive={Environment.UserInteractive}; session={System.Diagnostics.Process.GetCurrentProcess().SessionId}");
@@ -25,6 +26,23 @@ internal static class Program
             return StartUi();
         }
         catch (Exception ex) { Diagnostics.Write("Application bootstrap failed", ex); return 1; }
+    }
+    private static bool ValidateArguments(string[] args)
+    {
+        try
+        {
+            var index = Array.IndexOf(args, "--data-dir");
+            var smoke = args.Contains("--smoke-test");
+            if (smoke && index < 0) return false;
+            if (index < 0) return true;
+            if (args.Count(a => a == "--data-dir") != 1 || index + 1 >= args.Length || args[index + 1].StartsWith("--") || string.IsNullOrWhiteSpace(args[index + 1])) return false;
+            var directory = Path.GetFullPath(args[index + 1]);
+            if (File.Exists(directory)) return false;
+            // The smoke probe creates synthetic data and must never reuse a user's profile.
+            if (smoke && Directory.Exists(directory) && Directory.EnumerateFileSystemEntries(directory).Any()) return false;
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException) { return false; }
     }
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static int StartUi()

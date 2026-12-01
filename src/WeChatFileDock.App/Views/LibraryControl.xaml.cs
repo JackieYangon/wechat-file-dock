@@ -47,7 +47,7 @@ public sealed partial class LibraryControl : UserControl
     {
         if (ViewModel is null) return;
         // Do not replace row objects while the user is selecting, opening a menu, or dragging.
-        if (FileList.SelectedItems.Count > 0 || ViewModel.IsDragging) return;
+        if (FileList.SelectedItems.Count > 0 || ViewModel.IsDragging) { StatusText.Text = _services?.Status + " · Esc 取消选择并刷新"; return; }
         await ViewModel.RefreshAsync();
         SummaryText.Text = ViewModel.Summary;
         StatusText.Text = ViewModel.Status;

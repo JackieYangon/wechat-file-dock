@@ -74,11 +74,27 @@ public sealed class AcrylicService : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _root.ActualThemeChanged -= ThemeChanged;
-        _settings.ColorValuesChanged -= ColorsChanged;
-        _accessibility.HighContrastChanged -= HighContrastChanged;
-        _window.SystemBackdrop = null;
-        _backdrop?.DisposeController();
+        try
+        {
+            ReleaseAtClose(() => _root.ActualThemeChanged -= ThemeChanged);
+            ReleaseAtClose(() => _settings.ColorValuesChanged -= ColorsChanged);
+            ReleaseAtClose(() => _accessibility.HighContrastChanged -= HighContrastChanged);
+            // Window.Closed can arrive after the native target has gone away.
+            ReleaseAtClose(() => _window.SystemBackdrop = null);
+        }
+        finally
+        {
+            ReleaseAtClose(() => _backdrop?.DisposeController());
+        }
+    }
+
+    private static void ReleaseAtClose(Action cleanup)
+    {
+        try { cleanup(); }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException)
+        {
+            System.Diagnostics.Trace.TraceWarning("Backdrop target already closed: {0}", ex.Message);
+        }
     }
 }
 
@@ -130,7 +146,9 @@ internal sealed class NeutralAcrylicBackdrop : SystemBackdrop
 
     public void DisposeController()
     {
-        _controller?.Dispose();
+        var controller = _controller;
         _controller = null;
+        controller?.Dispose();
     }
 }
+
