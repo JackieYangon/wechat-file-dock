@@ -22,18 +22,87 @@ public static class PathPolicy
     }
     public static void Validate(string archiveRoot, IEnumerable<SourceFolder> sources)
     {
-        RejectLinks(archiveRoot);
         var enabled=sources.Where(s=>s.Enabled).ToArray();
+        // Check supported syntax before querying links or existence. Keys are for
+        // this overlap check only; never persist them as source identities/paths.
+        var archiveKey=OverlapComparisonKey(archiveRoot);
+        var sourceKeys=enabled.Select(s=>OverlapComparisonKey(s.Path)).ToArray();
+        RejectLinks(archiveRoot);
         for(int i=0;i<enabled.Length;i++) for(int j=i+1;j<enabled.Length;j++)
-            if(IsWithin(enabled[i].Path,enabled[j].Path) || IsWithin(enabled[j].Path,enabled[i].Path))
+            if(IsWithin(sourceKeys[i],sourceKeys[j]) || IsWithin(sourceKeys[j],sourceKeys[i]))
                 throw new ArgumentException("多个来源目录不能相同或互相包含；请只选择需要监控的最小范围。");
-        foreach (var source in sources.Where(s => s.Enabled))
+        for(int i=0;i<enabled.Length;i++)
         {
-            RejectLinks(source.Path);
-            if (IsWithin(source.Path, archiveRoot) || IsWithin(archiveRoot, source.Path))
+            RejectLinks(enabled[i].Path);
+            if(IsWithin(sourceKeys[i],archiveKey) || IsWithin(archiveKey,sourceKeys[i]))
                 throw new ArgumentException("归档目录与来源目录不能相同或互相包含。");
         }
     }
+
+    internal static string OverlapComparisonKey(string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        if(!OperatingSystem.IsWindows()) return Normalize(path);
+        if(!LooksLikeDevicePath(path))
+        {
+            path=Normalize(path);
+            if(!LooksLikeDevicePath(path)) return path;
+        }
+        if(!path.StartsWith(@"\\?\",StringComparison.Ordinal)) throw UnsupportedDevicePath();
+        string rest=path[4..], comparison, components;
+        if(rest.Length>=3 && char.IsAsciiLetter(rest[0]) && rest[1]==':' && rest[2]=='\\')
+        {
+            comparison=rest;
+            components=rest[3..];
+        }
+        else if(rest.StartsWith(@"UNC\",StringComparison.OrdinalIgnoreCase))
+        {
+            components=rest[4..];
+            var shareSeparator=components.IndexOf('\\');
+            if(shareSeparator<=0 || shareSeparator==components.Length-1) throw UnsupportedDevicePath();
+            comparison=@"\\"+components;
+        }
+        else throw UnsupportedDevicePath();
+
+        // Extended syntax bypasses ordinary Win32 normalization. Strip only the
+        // namespace of a safe component sequence, never normalize . / .., trailing
+        // dots/spaces or device names into a potentially different directory.
+        if(components.Length>0)
+        {
+            var parts=components.Split('\\');
+            int count=parts.Length-(parts[^1].Length==0 ? 1 : 0);
+            if(count==0) throw UnsupportedDevicePath();
+            for(int i=0;i<count;i++)
+            {
+                var component=parts[i];
+                if(component.Length==0 || component.EndsWith('.') || component.EndsWith(' ') ||
+                    component.IndexOfAny(Path.GetInvalidFileNameChars())>=0 || IsDosDeviceComponent(component))
+                    throw UnsupportedDevicePath();
+            }
+        }
+        return Normalize(comparison);
+    }
+
+    private static bool LooksLikeDevicePath(string path)
+    {
+        static bool Separator(char c)=>c is '\\' or '/';
+        return path.StartsWith(@"\??",StringComparison.Ordinal) ||
+            (path.Length>=3 && Separator(path[0]) && Separator(path[1]) && path[2] is '?' or '.');
+    }
+
+    private static bool IsDosDeviceComponent(string component)
+    {
+        int dot=component.IndexOf('.');
+        string name=(dot<0 ? component : component[..dot]).TrimEnd(' ');
+        if(name.Equals("CON",StringComparison.OrdinalIgnoreCase) || name.Equals("PRN",StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("AUX",StringComparison.OrdinalIgnoreCase) || name.Equals("NUL",StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("CONIN$",StringComparison.OrdinalIgnoreCase) || name.Equals("CONOUT$",StringComparison.OrdinalIgnoreCase)) return true;
+        return name.Length==4 && (name.StartsWith("COM",StringComparison.OrdinalIgnoreCase) || name.StartsWith("LPT",StringComparison.OrdinalIgnoreCase)) &&
+            (name[3] is >= '1' and <= '9' or '¹' or '²' or '³');
+    }
+
+    private static ArgumentException UnsupportedDevicePath() =>
+        new("此设备路径格式暂不支持。请选择普通盘符或网络共享目录；设备路径不能包含 .、..、尾部点或空格。");
     public static string SafeName(string value)
     {
         var invalid = System.IO.Path.GetInvalidFileNameChars();

@@ -74,8 +74,13 @@ var tests=new List<(string Name,Func<Task> Run)>
     ("missing archived file is reported accurately",MissingArchive),
     ("overlapping sources and drive-root ancestry are rejected",SourceOverlap),
 };
-if(OperatingSystem.IsWindows()) tests.Insert(0,("WAL opens with a mapped SHM file and retains original table data",SqliteShmRegression.Run));
-else Console.WriteLine("SKIP mapped SHM regression: Windows VFS required (not counted as passed).");
+if(OperatingSystem.IsWindows())
+{
+    tests.Insert(0,("WAL opens with a mapped SHM file and retains original table data",SqliteShmRegression.Run));
+    tests.Add(("device path aliases cannot bypass directory overlap validation",DevicePathValidationRegression.LocalAliases));
+    tests.Add(("device namespace grammar preserves ordinary identity and UNC boundaries",DevicePathValidationRegression.NamespaceGrammar));
+}
+else Console.WriteLine("SKIP mapped SHM and device-path regressions: Windows required (not counted as passed).");
 int failures=0;
 foreach(var (name,run) in tests)
 {
