@@ -7,7 +7,7 @@
 <p align="center"><b>收到的文件，留在手边。</b><br />电脑收到一份，文件坞留下一份。找到文件，拖进聊天框。</p>
 
 <p align="center">
-  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/版本-v0.1.0_预发布-555555?style=flat-square" alt="v0.1.0 预发布，待实机验收" /></a>
+  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.1"><img src="https://img.shields.io/badge/版本-v0.1.1_预发布-555555?style=flat-square" alt="v0.1.1 预发布" /></a>
   <img src="https://img.shields.io/badge/目标-Windows_11_x64-555555?style=flat-square" alt="目标 Windows 11 x64" />
   <img src="https://img.shields.io/badge/.NET-10_LTS-555555?style=flat-square" alt=".NET 10 LTS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License" /></a>
@@ -20,7 +20,7 @@
   <a href="https://github.com/JackieYangon/wechat-file-dock/issues">反馈与建议</a>
 </p>
 
-> 顶部是原创交互概念图，非运行截图。**v0.1.0 已确认存在启动问题，请暂缓下载。** v0.1.1 修复版正在验证：已通过交互桌面会话的隔离启动和归档自检，微信拖放、材质目视与干净机器验收仍未完成。实际验证记录见 [TESTING](docs/TESTING.md)。
+> 顶部是原创交互概念图，非运行截图。**v0.1.1 已通过普通用户交互桌面会话的隔离自动自检**，覆盖启动、视图创建、隐藏窗口后后台归档、最小化恢复和重复启动唤回。材质目视、向微信和资源管理器实际拖放，以及无开发 SDK 的干净机器运行仍未验证。实际验证记录见 [TESTING](docs/TESTING.md)。
 
 ## 文件留在电脑上，也留在手边
 
@@ -77,7 +77,7 @@
 
 ## 获取和运行
 
-下载 [v0.1.0 免安装 ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.0/WeChatFileDock-v0.1.0-win-x64.zip)，或到 [Release 页面](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.0) 查看说明与 [SHA256 校验清单](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.0/SHA256SUMS.txt)。这是预发布版，适合先用独立测试目录试用。
+下载 [v0.1.1 免安装 ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.1/WeChatFileDock-v0.1.1-win-x64.zip)，或到 [Release 页面](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.1) 查看说明与 [SHA256 校验清单](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.1/SHA256SUMS.txt)。这是预发布版，适合先用独立测试目录试用。
 
 **解压整个 ZIP 后运行其中的 `WeChatFileDock.exe`**，不需要安装程序，也不要把 EXE 单独移出目录。退出应用后，可以移动或删除解压目录；默认应用数据与已归档文件保存在独立位置，不会随解压目录一起删除。
 

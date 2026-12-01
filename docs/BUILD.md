@@ -1,6 +1,6 @@
 # 构建、运行与打包
 
-主要目标是 Windows 11 x64。v0.1.0 以免安装 ZIP 预发布；自动构建成功与 Release 发布不代表已通过干净机器或微信实机验收。
+主要目标是 Windows 11 x64。v0.1.1 以免安装 ZIP 预发布，已通过普通用户交互桌面会话的隔离自动自检。材质目视、向微信和资源管理器实际拖放、无开发 SDK 的干净机器运行仍未验证。
 
 ## 固定工具链
 
@@ -35,17 +35,18 @@ powershell -ExecutionPolicy Bypass -File scripts/build.ps1
 
 ```powershell
 dotnet run --project tests/WeChatFileDock.Core.Tests/WeChatFileDock.Core.Tests.csproj -c Release
+dotnet run --project tests/WeChatFileDock.Services.Tests/WeChatFileDock.Services.Tests.csproj -c Release
 dotnet run --project tests/WeChatFileDock.Native.Tests/WeChatFileDock.Native.Tests.csproj -c Release
 dotnet build src/WeChatFileDock.App/WeChatFileDock.App.csproj -c Release -p:Platform=x64
 ```
 
-核心测试与 Native 生命周期测试均为控制台验收程序，任何断言失败以非零状态退出；不使用 `dotnet test` 发现用例。核心测试创建独立临时来源与归档，不操作真实微信目录。Native 测试要求 Windows；无交互 shell 时仍验证回调与释放，但明确跳过图标呈现。`scripts/test.ps1` 在 Windows 上依次执行两套测试。
+Core、Services 与 Native 测试均为控制台验收程序，任何断言失败以非零状态退出；不使用 `dotnet test` 发现用例。Core 测试创建独立临时来源与归档，不操作真实微信目录。Services 测试以子进程 `--data-dir` 隔离真实配置和 SQLite，验证保存失败、引擎启动失败、暂停状态回滚及首次配置重试，并通过实际文件监听确认监控恢复。Services 与 Native 测试要求 Windows；Native 在无交互 shell 时仍验证回调与释放，但明确跳过图标呈现。`scripts/test.ps1` 在 Windows 上依次运行这些验收程序。
 
 可以从应用项目输出目录运行 `WeChatFileDock.exe`，或直接使用下述发布目录中的 EXE。以普通 Windows 用户权限运行；不要用管理员权限解决拖放兼容性问题。
 
 ## 可选：交互桌面隔离烟测
 
-应用已构建和核心数据测试通过，并不等于 GUI 启动或微信交互已经通过。当前执行环境是非交互 Session 0；早期 WinUI 启动曾出现尚未完全定位的原生 failfast，最终入口对此环境明确 SKIP。完整记录见 [TESTING](TESTING.md)。
+v0.1.1 已在普通用户的交互式 Windows 11 桌面（Session 1）通过隔离自动自检，覆盖 WinUI 和三类窗口创建、归档文件在源文件删除后仍存在、StorageItems 数据包、列表加载与选择保护、隐藏窗口后的自动归档、最小化恢复、重复启动激活已有实例，以及运行库从应用目录加载。非交互 Session 0 仍明确返回 SKIP，不能计为 GUI 通过。完整记录见 [TESTING](TESTING.md)。
 
 在普通用户交互式 Windows 11 桌面，可从仓库或发布包目录运行：
 
@@ -54,13 +55,13 @@ powershell -ExecutionPolicy Bypass -File scripts/smoke.ps1 `
   -ExePath "<发布目录>\WeChatFileDock.exe"
 ```
 
-也可直接向 EXE 传入 `--smoke-test --data-dir <新的独立目录>`。不要使用真实应用数据或微信文件目录。烟测创建模拟附件和副本、初始化视图并核对 StorageItems，结果和日志留在指定目录；不发送微信消息。退出码 `0=PASS`、`1=FAIL`、`2=SKIP`。脚本遇到其他原生异常退出也按失败处理。PASS 仍不代表视觉效果、跨进程拖放或干净机器验收通过。
+也可直接向 EXE 传入 `--smoke-test --data-dir <新的独立目录>`。不要使用真实应用数据或微信文件目录。烟测创建模拟附件和副本，执行上述自动检查，并只读记录发现的候选目录数量；结果和日志留在指定目录，不发送微信消息。退出码 `0=PASS`、`1=FAIL`、`2=SKIP`。脚本遇到其他原生异常退出也按失败处理。PASS 不代表材质已经过目视检查，也不代表向微信或资源管理器实际拖放、无开发 SDK 的干净机器运行已通过。
 
 ## 下载预发布版
 
-[v0.1.0 Release](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.0) 提供：
+[v0.1.1 Release](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.1) 提供：
 
-- `WeChatFileDock-v0.1.0-win-x64.zip`：完整自包含程序目录，解压后运行其中的 `WeChatFileDock.exe`。
+- `WeChatFileDock-v0.1.1-win-x64.zip`：完整自包含程序目录，解压后运行其中的 `WeChatFileDock.exe`。
 - `SHA256SUMS.txt`：发布资产的 SHA256 清单。用 `Get-FileHash -Algorithm SHA256 <ZIP路径>` 核对结果。
 
 该版本不提供安装器。ZIP 中的 EXE 是应用入口，必须与同目录依赖一起保留。默认配置和归档在 `%LOCALAPPDATA%\WeChatFileDock`；退出后删除解压目录不会删除这些数据。
@@ -80,7 +81,7 @@ dotnet publish src/WeChatFileDock.App/WeChatFileDock.App.csproj `
   -p:PublishTrimmed=false -o artifacts/<本次构建目录>
 ```
 
-每次使用独立时间戳目录，保留已有构建。脚本检查 EXE、.NET 原生运行时、WinUI 和 SQLite 原生依赖，并调用 `verify-runtime.ps1` 解析普通/延迟 PE 导入以排查缺失的外部 VC++ 运行库，再复制 README、LICENSE、docs 和无需 SDK 的 smoke/verify-runtime 工具脚本，创建 ZIP 与 `.sha256`。
+每次使用独立时间戳目录，保留已有构建。脚本检查 EXE、.NET 原生运行时、WinUI、SQLite 原生依赖及包含编译后 XAML 的 `WeChatFileDock.pri`；缺失资源索引时停止打包。它还调用 `verify-runtime.ps1` 解析普通/延迟 PE 导入以排查缺失的外部 VC++ 运行库，再复制 README、LICENSE、docs 和无需 SDK 的 smoke/verify-runtime 工具脚本，创建 ZIP 与 `.sha256`。构建或检查失败时只清理本次新建的不完整输出；清理失败会打印警告，不触碰先前的构建。
 
 - `SelfContained=true` 包含 .NET 运行时。
 - `WindowsAppSDKSelfContained=true` 包含 Windows App SDK Framework 本地依赖。
@@ -99,7 +100,7 @@ Get-FileHash -Algorithm SHA256 artifacts/WeChatFileDock-win-x64-<构建标识>.z
 
 ## CI
 
-`.github/workflows/windows.yml` 在 Windows runner 上执行核心测试、应用构建和自包含发布，然后上传 ZIP 与 SHA256。它可以手动触发，也会响应主分支推送和 pull request。
+`.github/workflows/windows.yml` 在 Windows runner 上执行 `scripts/test.ps1`、应用构建和自包含发布，然后上传 ZIP 与 SHA256。它可以手动触发，也会响应主分支推送和 pull request。
 
 CI artifact 是该提交的构建产物，不自动等同于面向用户发布的 Release。工作流不自动提交、打 tag 或发布。未执行过的云端 CI 不能标为通过。
 
@@ -108,7 +109,7 @@ CI artifact 是该提交的构建产物，不自动等同于面向用户发布�
 - **SDK 不匹配：** 先检查 `dotnet --info` 与 `global.json`，安装固定 SDK 或兼容补丁。
 - **NuGet 失败：** 检查网络、代理和 `nuget.org` 访问。首次构建需要下载依赖。
 - **XAML 构建失败：** 保留首个编译器错误；确认运行 Windows x64，未用 ARM64/x86 覆盖项目平台。
-- **解压后不能运行：** 确认完整解压，记录系统版本及缺少的 DLL；不要仅复制 EXE。
+- **解压后不能运行：** 确认完整解压并保留 `WeChatFileDock.pri` 和依赖文件；不要仅复制 EXE。程序捕获到启动异常时会显示原生提示及日志路径，默认日志为 `%LOCALAPPDATA%\WeChatFileDock\Logs\app.log`。反馈时提供系统版本和日志中的错误摘要。
 - **拖放无响应：** 确认双方权限级别一致，先试资源管理器和复制文件/粘贴，再记录微信版本。
 
 ## 官方依据

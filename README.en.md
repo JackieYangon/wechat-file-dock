@@ -7,7 +7,7 @@
 <p align="center"><b>Keep received files close.</b><br />When a file reaches your computer, the dock keeps a copy. Find it, then drag it into your chat.</p>
 
 <p align="center">
-  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/Version-v0.1.0_Prerelease-555555?style=flat-square" alt="v0.1.0 prerelease, desktop acceptance pending" /></a>
+  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.1"><img src="https://img.shields.io/badge/Version-v0.1.1_Prerelease-555555?style=flat-square" alt="v0.1.1 prerelease" /></a>
   <img src="https://img.shields.io/badge/Target-Windows_11_x64-555555?style=flat-square" alt="Windows 11 x64 target" />
   <img src="https://img.shields.io/badge/.NET-10_LTS-555555?style=flat-square" alt=".NET 10 LTS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License" /></a>
@@ -20,7 +20,7 @@
   <a href="https://github.com/JackieYangon/wechat-file-dock/issues">Feedback</a>
 </p>
 
-> The header is an original interaction concept, not an app screenshot. **v0.1.0 has a confirmed startup defect; please hold off downloading it.** The v0.1.1 fix is being validated: isolated startup and archive checks now pass in an interactive desktop session; WeChat drag-and-drop, material appearance, and clean-machine acceptance remain unverified. See the [validation record](docs/TESTING.md).
+> The header is an original interaction concept, not an app screenshot. **v0.1.1 has passed isolated automated checks in an ordinary user's interactive desktop session**, covering startup, view creation, archiving while the dock is hidden, restoring a minimized window, and activating the existing instance on a second launch. Visual material checks, actual dragging into WeChat and Explorer, and running on a clean machine without a development SDK remain unverified. See the [validation record](docs/TESTING.md).
 
 ## Keep files on your computer, and within reach
 
@@ -77,7 +77,7 @@ Right-click the tray icon to show or hide the dock, open file management or the 
 
 ## Get and run the app
 
-Download the [v0.1.0 portable ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.0/WeChatFileDock-v0.1.0-win-x64.zip), or visit the [Release page](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.0) for notes and the [SHA256 checksum list](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.0/SHA256SUMS.txt). This is a prerelease; try it with an independent test folder first.
+Download the [v0.1.1 portable ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.1/WeChatFileDock-v0.1.1-win-x64.zip), or visit the [Release page](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.1) for notes and the [SHA256 checksum list](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.1/SHA256SUMS.txt). This is a prerelease; try it with an independent test folder first.
 
 **Extract the entire ZIP and run `WeChatFileDock.exe` inside it.** No installer is required. Do not move the EXE away from its dependencies. After exiting the app, you can move or delete the extracted program folder; default app data and archived files are stored separately and are retained.
 
