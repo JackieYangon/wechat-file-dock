@@ -9,19 +9,21 @@
 | 项目 | 状态与证据 |
 | --- | --- |
 | 归档自动测试 | 34/34 通过；新增首次离线来源的旧文件基线、已有来源的离线新增补扫，以及取消扫描后其他来源持续监听；另覆盖失败恢复、暂存副本保留和异常候选隔离 |
+| 设置服务回归 | 4/4 独立子进程场景通过：只读配置保存失败、引擎启动失败、暂停状态回滚、首次配置失败；均用真实监听及 SQLite 验证后续归档 |
 | Native 自动测试 | Session 0 的 13 项断言及 Session 1 的 14 项断言通过；包括中文/空格、多文件 Copy/StorageItems、托盘注册/定位/释放、负坐标菜单锚点。非交互会话的图标显示检查明确 SKIP |
 | WinUI 构建与 ZIP | Release x64 自包含发布成功；ZIP 527 条目，应用 PRI 与编译目录的 SHA256 相同，内嵌三个 XBF |
 | 原生运行依赖 | 扫描 281 个 DLL/EXE、1374 项普通及延迟导入，无外部 MSVCP/VCRUNTIME/CONCRT/VCOMP 导入 |
 | 真实交互会话启动 | 已通过；使用普通权限 InteractiveToken 在 Session 1 运行隔离自检，进程退出码为 0 |
 | 完整 ZIP 解压运行 | 已通过开发虚拟机上的解压启动；含中文和空格的解压路径同样通过。不是无 SDK 的干净机器验收 |
 | 视图与归档 | 悬浮窗、管理和设置视图成功创建；删除模拟来源后副本保留，文件列表加载归档 StorageFile，异步刷新保护验证通过 |
+| 窗口生命周期自检 | Session 1 通过隐藏悬浮窗/关闭管理窗口后新文件自动归档、窗口不自行弹出、最小化恢复、重复进程退出并激活原窗口；这是程序内操作的集成自检，未替代鼠标点击验收 |
 | 实际运行模块来源 | CoreCLR、Microsoft.UI.Xaml 和 SQLite 原生模块均从本次应用目录加载 |
 | 托盘 | Session 1 的 Shell_NotifyIcon 注册、图标位置查询和释放后消失检查通过；图标目视、真实点击菜单和 Explorer 重启恢复仍待验证 |
 | 真实微信候选发现 | 该环境只读发现 3 个候选来源；不代表已验证当前账号身份、接收附件或其他微信版本 |
 | 材质效果与跨应用拖放 | 未验证；桌面控制工具在启动时遇到 runner pipe-in 超时，不能执行鼠标操作或取得截图 |
 | 干净 Windows 解压运行 | 未验证；仍需无开发 SDK 的独立机器验收 |
 
-`--smoke-test` 的实际结果包括 `WinUiInitialized`、`ViewsCreated`、`ArchiveSurvivesSourceDeletion`、`StorageItemsRoundTrip`、`LibraryRowsLoaded`、`RefreshGuardVerified`、`LocalRuntimeModulesVerified`、`TrayRegistered` 和 `Interactive` 为 true；`VisualOrCrossProcessDragTested` 明确为 false。测试只删除独立测试来源中的合成文件，没有修改微信数据或发送消息。
+`--smoke-test` 的实际结果包括 `WinUiInitialized`、`ViewsCreated`、`ArchiveSurvivesSourceDeletion`、`StorageItemsRoundTrip`、`LibraryRowsLoaded`、`RefreshGuardVerified`、`HiddenWindowMonitoring`、`MinimizedWindowRestored`、`DuplicateInstanceActivated`、`LocalRuntimeModulesVerified`、`TrayRegistered` 和 `Interactive` 为 true；`VisualOrCrossProcessDragTested` 明确为 false。测试只删除独立测试来源中的合成文件，没有修改微信数据或发送消息。
 
 已重现并修复两个启动问题：
 
@@ -40,6 +42,7 @@ powershell -ExecutionPolicy Bypass -File scripts/test.ps1
 
 ```powershell
 dotnet run --project tests/WeChatFileDock.Core.Tests/WeChatFileDock.Core.Tests.csproj -c Release
+dotnet run --project tests/WeChatFileDock.Services.Tests/WeChatFileDock.Services.Tests.csproj -c Release
 dotnet run --project tests/WeChatFileDock.Native.Tests/WeChatFileDock.Native.Tests.csproj -c Release
 ```
 

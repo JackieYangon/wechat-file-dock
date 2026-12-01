@@ -86,11 +86,13 @@ public partial class App : Application
         Directory.CreateDirectory(source);
         var sourceFile = Path.Combine(source, "中文 smoke 文件.txt");
         await File.WriteAllTextAsync(sourceFile, "WeChat File Dock isolated startup test");
-        var settings = _services!.Settings;
-        settings.ArchiveRoot = Path.Combine(SettingsStore.DataDirectory, "SmokeArchive");
-        settings.Sources = [new WeChatFileDock.Core.SourceFolder("smoke", source, "Isolated self-test")];
-        settings.SetupComplete = true;
-        await _services.ApplyAsync(settings);
+        var settings = new DockSettings
+        {
+            ArchiveRoot = Path.Combine(SettingsStore.DataDirectory, "SmokeArchive"),
+            Sources = [new WeChatFileDock.Core.SourceFolder("smoke", source, "Isolated self-test")],
+            SetupComplete = true
+        };
+        await _services!.ApplyAsync(settings);
         await _services.Engine!.ArchiveFileAsync(sourceFile, "smoke");
         var records = await _services.Store.QueryAsync();
         var item = records.Single(r => r.Status == "Archived");
@@ -116,6 +118,43 @@ public partial class App : Application
         }
         if (_dock!.Library.ViewModel!.Files.All(row => row.Id != item.Id)) throw new IOException("The window's library did not load the archived row.");
 
+        _manager!.Close();
+        _dock.HideDock();
+        if (_dock.IsVisible || !_services.Engine!.IsRunning) throw new IOException("Hiding the dock stopped the archive service or left the window visible.");
+        var backgroundFile = Path.Combine(source, "隐藏窗口 后的新文件.txt");
+        await File.WriteAllTextAsync(backgroundFile, "Created while the dock is hidden and the manager is closed.");
+        WeChatFileDock.Core.ArchiveRecord? backgroundRecord = null;
+        var watcherDeadline = DateTimeOffset.UtcNow.AddSeconds(15);
+        while (DateTimeOffset.UtcNow < watcherDeadline)
+        {
+            backgroundRecord = (await _services.Store.QueryAsync()).FirstOrDefault(row => row.SourcePath == backgroundFile && row.Status == "Archived");
+            if (backgroundRecord is not null) break;
+            await Task.Delay(100);
+        }
+        if (backgroundRecord is null || !File.Exists(backgroundRecord.ArchivePath)) throw new IOException("The hidden dock did not archive a newly created file through its watcher.");
+        if (_dock.IsVisible) throw new IOException("Receiving a file unexpectedly reopened the hidden dock.");
+        _dock.ShowDock();
+        if (_dock.AppWindow.Presenter is not Microsoft.UI.Windowing.OverlappedPresenter presenter) throw new IOException("Unexpected window presenter.");
+        presenter.Minimize();
+        await Task.Delay(100);
+        _dock.ShowDock();
+        await Task.Delay(100);
+        if (presenter.State == Microsoft.UI.Windowing.OverlappedPresenterState.Minimized) throw new IOException("Showing the dock did not restore its minimized window.");
+
+        _dock.HideDock();
+        var duplicateStart = new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true };
+        duplicateStart.ArgumentList.Add("--data-dir");
+        duplicateStart.ArgumentList.Add(SettingsStore.DataDirectory);
+        using (var duplicate = System.Diagnostics.Process.Start(duplicateStart) ?? throw new IOException("Could not start duplicate-instance probe."))
+        using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+        {
+            try { await duplicate.WaitForExitAsync(timeout.Token); }
+            catch (OperationCanceledException) { if (!duplicate.HasExited) duplicate.Kill(); await duplicate.WaitForExitAsync(); throw new IOException("Duplicate instance did not exit."); }
+            if (duplicate.ExitCode != 0) throw new IOException("Duplicate-instance activation failed.");
+        }
+        for (var attempt = 0; attempt < 40 && !_dock.IsVisible; attempt++) await Task.Delay(50);
+        if (!_dock.IsVisible) throw new IOException("Duplicate launch did not activate the original dock.");
+
         var appDirectory = Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         using var process = System.Diagnostics.Process.GetCurrentProcess();
         var modules = process.Modules.Cast<System.Diagnostics.ProcessModule>().ToArray();
@@ -127,7 +166,8 @@ public partial class App : Application
         }
         var discovered = await new WeChatFileDock.Core.DiscoveryService().DiscoverAsync();
         var result = new { WinUiInitialized = true, ViewsCreated = true, ArchiveSurvivesSourceDeletion = true, StorageItemsRoundTrip = true,
-            LibraryRowsLoaded = true, RefreshGuardVerified = true, LocalRuntimeModulesVerified = true, DiscoveredCandidateCount = discovered.Count,
+            LibraryRowsLoaded = true, RefreshGuardVerified = true, HiddenWindowMonitoring = true, MinimizedWindowRestored = true,
+            DuplicateInstanceActivated = true, LocalRuntimeModulesVerified = true, DiscoveredCandidateCount = discovered.Count,
             TrayRegistered = _tray!.IsRegistered, Interactive = Environment.UserInteractive, VisualOrCrossProcessDragTested = false };
         await File.WriteAllTextAsync(Path.Combine(SettingsStore.DataDirectory, "smoke-result.json"), System.Text.Json.JsonSerializer.Serialize(result, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
         await ExitAsync();

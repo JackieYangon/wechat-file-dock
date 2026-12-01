@@ -58,11 +58,35 @@ public static class SettingsStore
         }
     }
     public static void Save(DockSettings settings)
+        => WriteAtomic(JsonSerializer.SerializeToUtf8Bytes(settings, Json));
+
+    internal static byte[]? CaptureSnapshot()
+        => File.Exists(SettingsPath) ? File.ReadAllBytes(SettingsPath) : null;
+
+    internal static void RestoreSnapshot(byte[]? snapshot)
+    {
+        if (snapshot is null) File.Delete(SettingsPath);
+        else WriteAtomic(snapshot);
+    }
+
+    private static void WriteAtomic(byte[] contents)
     {
         Directory.CreateDirectory(DataDirectory);
-        var temporary = SettingsPath + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(settings, Json));
-        File.Move(temporary, SettingsPath, true);
+        var temporary = SettingsPath + ".tmp-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(contents);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(temporary, SettingsPath, true);
+        }
+        finally
+        {
+            try { File.Delete(temporary); }
+            catch { /* Preserve the original write failure; never touch another save's file. */ }
+        }
     }
 }
 

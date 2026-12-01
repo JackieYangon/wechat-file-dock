@@ -21,7 +21,7 @@ public sealed class AppServices : IAsyncDisposable
             if (_disposed) return;
             await Store.InitializeAsync();
             IsInitialized = true;
-            if (Settings.SetupComplete) await RestartEngineAsync();
+            if (Settings.SetupComplete) await RestartEngineAsync(Settings);
         }
         finally { _lifecycle.Release(); }
     }
@@ -34,21 +34,98 @@ public sealed class AppServices : IAsyncDisposable
             var enabled = settings.Sources.Where(s => s.Enabled).ToList();
             if (enabled.Count == 0) throw new InvalidOperationException("请至少选择一个来源目录。");
             await using (var validation = new ArchiveEngine(Store, settings.ArchiveRoot, enabled, settings.Categories)) { }
-            if (Engine is not null) { await Engine.DisposeAsync(); Engine = null; }
-            Settings = settings;
-            SettingsStore.Save(Settings);
-            await RestartEngineAsync();
+            var previousSettings = Settings;
+            var previousEngine = Engine;
+            var previousStatus = Status;
+            var wasRunning = previousEngine?.IsRunning == true;
+            var wasPaused = previousEngine?.IsPaused == true;
+            var snapshot = SettingsStore.CaptureSnapshot();
+
+            // A read-only file, full disk or failed atomic replacement must leave the
+            // currently running monitor untouched. Only switch engines after this succeeds.
+            SettingsStore.Save(settings);
+            try
+            {
+                if (previousEngine is not null) await previousEngine.DisposeAsync();
+                Engine = null;
+                await RestartEngineAsync(settings);
+
+                // Window placement can be saved while startup awaits a baseline scan.
+                // Finish persistence and publish the settings together, without an await
+                // in between, so such a save cannot leave the old configuration on disk.
+                SettingsStore.Save(settings);
+                Settings = settings;
+            }
+            catch (Exception applyError)
+            {
+                var rollbackErrors = new List<Exception>();
+                var failedEngine = Engine;
+                Engine = null;
+                if (failedEngine is not null)
+                {
+                    try { await failedEngine.DisposeAsync(); }
+                    catch (Exception cleanupError) { rollbackErrors.Add(cleanupError); }
+                }
+                Settings = previousSettings;
+                try { SettingsStore.RestoreSnapshot(snapshot); }
+                catch (Exception restoreError) { rollbackErrors.Add(restoreError); }
+
+                if (previousEngine is not null)
+                {
+                    try
+                    {
+                        if (wasRunning) await RestartEngineAsync(previousSettings, wasPaused);
+                        else
+                        {
+                            // A cancelled first baseline was intentionally not monitoring.
+                            Engine = CreateEngine(previousSettings);
+                            if (wasPaused) Engine.Pause();
+                        }
+                    }
+                    catch (Exception restartError)
+                    {
+                        rollbackErrors.Add(restartError);
+                        var recoveryEngine = Engine;
+                        Engine = null;
+                        if (recoveryEngine is not null)
+                        {
+                            try { await recoveryEngine.DisposeAsync(); }
+                            catch (Exception cleanupError) { rollbackErrors.Add(cleanupError); }
+                        }
+                    }
+                }
+                Status = rollbackErrors.Count == 0
+                    ? wasRunning ? (wasPaused ? "新设置未能应用，原配置已恢复，归档保持暂停。" : "新设置未能应用，已恢复原配置并继续监控。") : previousStatus
+                    : "新设置未能应用，恢复原配置时也遇到问题，请查看诊断日志。";
+                Diagnostics.Write("Applying settings failed; previous configuration recovery attempted", applyError);
+                if (rollbackErrors.Count > 0)
+                {
+                    var failure = new AggregateException("设置应用失败，原配置或监控未能完整恢复。请查看诊断日志。", new[] { applyError }.Concat(rollbackErrors));
+                    Diagnostics.Write("Settings rollback incomplete", failure);
+                    Changed?.Invoke(this, EventArgs.Empty);
+                    throw failure;
+                }
+                Changed?.Invoke(this, EventArgs.Empty);
+                throw;
+            }
             SettingsChanged?.Invoke(this, EventArgs.Empty);
         }
         finally { _lifecycle.Release(); }
     }
-    private async Task RestartEngineAsync()
+    private ArchiveEngine CreateEngine(DockSettings settings)
     {
-        Engine = new ArchiveEngine(Store, Settings.ArchiveRoot, Settings.Sources.Where(s => s.Enabled).ToArray(), Settings.Categories);
-        Engine.StatusChanged += (_, status) => { Status = status; Changed?.Invoke(this, EventArgs.Empty); };
-        Engine.ScanProgressChanged += (_, progress) => { if (progress.IsScanning) { Status = $"扫描发现 {progress.Discovered} 个文件 · {Engine?.PendingCount ?? 0} 个待处理"; Changed?.Invoke(this, EventArgs.Empty); } };
-        Engine.Changed += (_, _) => Changed?.Invoke(this, EventArgs.Empty);
-        await Task.Run(() => Engine.StartAsync(Settings.ImportExisting));
+        var engine = new ArchiveEngine(Store, settings.ArchiveRoot, settings.Sources.Where(s => s.Enabled).ToArray(), settings.Categories);
+        engine.StatusChanged += (_, status) => { if (!ReferenceEquals(Engine, engine)) return; Status = status; Changed?.Invoke(this, EventArgs.Empty); };
+        engine.ScanProgressChanged += (_, progress) => { if (ReferenceEquals(Engine, engine) && progress.IsScanning) { Status = $"扫描发现 {progress.Discovered} 个文件 · {engine.PendingCount} 个待处理"; Changed?.Invoke(this, EventArgs.Empty); } };
+        engine.Changed += (_, _) => { if (ReferenceEquals(Engine, engine)) Changed?.Invoke(this, EventArgs.Empty); };
+        return engine;
+    }
+    private async Task RestartEngineAsync(DockSettings settings, bool paused = false)
+    {
+        var engine = CreateEngine(settings);
+        Engine = engine;
+        if (paused) engine.Pause();
+        await Task.Run(() => engine.StartAsync(settings.ImportExisting));
         Changed?.Invoke(this, EventArgs.Empty);
     }
     public void TogglePause()
