@@ -4,29 +4,31 @@
 
 ## 当前验证记录
 
-验证日期：2026-12-01。开发执行环境为 Windows x64，系统报告版本 `10.0.26300`，.NET SDK `10.0.404`。
+验证日期：2026-12-01。Windows 11 x64 系统报告版本 `10.0.26300`，.NET SDK `10.0.404`。虚拟机已安装并登录微信 `4.2.1.11`。以下是启动修复批次的实际结果，不能将窗口创建或托盘注册当作目视和跨应用交互验收。
 
 | 项目 | 状态与证据 |
 | --- | --- |
-| Core 编译 | 已通过；具体最终用例结果见下方自动测试记录 |
-| Native 服务编译 | 5 个服务文件使用选定依赖独立编译通过：0 警告、0 错误 |
-| 归档自动测试 | 最终实际执行 28/28 通过，无编译警告；`dotnet run --project tests/WeChatFileDock.Core.Tests -c Release --no-restore` |
-| 完整 WinUI 应用构建 | Release x64 已通过：0 警告、0 错误；命令 `dotnet build src/WeChatFileDock.App/WeChatFileDock.App.csproj -c Release -p:Platform=x64` |
-| 自包含发布与 ZIP | 已实际执行自包含 publish、ZIP 生成、EXE/.NET/WinUI/SQLite 依赖核对及 SHA256 一致性检查；本地构建使用 `.sha256`，v0.1.0 Release 使用 `SHA256SUMS.txt` 清单 |
-| 原生运行依赖 | 已实际扫描发布输出的 281 个 DLL/EXE、1374 项普通及延迟导入；无外部 MSVCP/VCRUNTIME/CONCRT/VCOMP 导入。每次打包均重新执行该检查 |
-| Windows 云端 CI | 已通过：提交 `b078b5b` 的 Windows x64 测试、WinUI 构建、自包含打包和产物上传全部成功；[运行记录](https://github.com/JackieYangon/wechat-file-dock/actions/runs/46621101717) |
-| WinUI GUI 启动烟测 | 未通过交互桌面验证。早期 Session 0 尝试发生 native failfast，最终入口改为非交互环境提前 SKIP（退出码 2）；详见下方说明 |
-| 真实桌面 Acrylic、主题与透明度 | 未验证；当前工具进程在非交互式 Windows Session 0 |
-| Native 托盘与文件包 | 最终 Native.Tests 实际 11 项断言通过：托盘回调/重试/释放 6 项，真实文件数据包 5 项；真实托盘图标明确跳过 |
-| 原生 StorageItems 同进程往返 | 2 个中文/带空格真实文件通过 Copy 操作、StorageItems 格式、去重、多文件路径往返和原文件保留检查；未写入剪贴板、未拖入外部应用 |
-| 托盘真实桌面行为 | 未验证；Session 0 无 Explorer shell，实际图标显示与点击待交互桌面验收 |
-| 资源管理器跨进程拖放 / 粘贴 | 未验证 |
-| 真实微信目录自动发现和接收文件 | 未验证；没有已验证的微信版本号 |
-| 干净 Windows 解压运行 | 未验证；开发机的 SDK/运行时不能替代此项，v0.1.0 因此标为预发布 |
+| 归档自动测试 | 31/31 通过；覆盖失败后恢复、带完整暂存副本的恢复任务保留，以及单个异常候选不影响其他来源 |
+| Native 自动测试 | 11 项断言通过；包括中文/空格、多文件 Copy/StorageItems 数据包；控制台 Session 0 的托盘显示检查明确 SKIP |
+| WinUI 构建与 ZIP | Release x64 自包含发布成功；ZIP 527 条目，应用 PRI 与编译目录的 SHA256 相同，内嵌三个 XBF |
+| 原生运行依赖 | 扫描 281 个 DLL/EXE、1374 项普通及延迟导入，无外部 MSVCP/VCRUNTIME/CONCRT/VCOMP 导入 |
+| 真实交互会话启动 | 已通过；使用普通权限 InteractiveToken 在 Session 1 运行隔离自检，进程退出码为 0 |
+| 完整 ZIP 解压运行 | 已通过开发虚拟机上的解压启动；含中文和空格的解压路径同样通过。不是无 SDK 的干净机器验收 |
+| 视图与归档 | 悬浮窗、管理和设置视图成功创建；删除模拟来源后副本保留，文件列表加载归档 StorageFile，异步刷新保护验证通过 |
+| 实际运行模块来源 | CoreCLR、Microsoft.UI.Xaml 和 SQLite 原生模块均从本次应用目录加载 |
+| 托盘 | Session 1 的 Shell_NotifyIcon 注册成功；图标目视、点击菜单和 Explorer 重启恢复仍待验证 |
+| 真实微信候选发现 | 该环境只读发现 3 个候选来源；不代表已验证当前账号身份、接收附件或其他微信版本 |
+| 材质效果与跨应用拖放 | 未验证；桌面控制工具在启动时遇到 runner pipe-in 超时，不能执行鼠标操作或取得截图 |
+| 干净 Windows 解压运行 | 未验证；仍需无开发 SDK 的独立机器验收 |
 
-环境探测中 `Environment.UserInteractive=False`，`GetShellWindow` 与 `Shell_TrayWnd` 均为 0，真实 Explorer 位于另一交互会话。不能将当前环境的隐藏启动或 API 调用当作桌面目视验收。
+`--smoke-test` 的实际结果包括 `WinUiInitialized`、`ViewsCreated`、`ArchiveSurvivesSourceDeletion`、`StorageItemsRoundTrip`、`LibraryRowsLoaded`、`RefreshGuardVerified`、`LocalRuntimeModulesVerified`、`TrayRegistered` 和 `Interactive` 为 true；`VisualOrCrossProcessDragTested` 明确为 false。测试只删除独立测试来源中的合成文件，没有修改微信数据或发送消息。
 
-早期 GUI 烟测在日志记录 `Process entered` 后、进入 `Application.Start` 回调前发生原生 failfast：`0xc000027b`，内部错误 `0x80070057`。该尝试处于 Session 0，具体根因尚未完全定位，不能推断交互桌面一定能够启动。最终入口检查 `Environment.UserInteractive`：非交互环境提前返回 2；`--smoke-test` 同时写出 `Status=SKIP`、`GuiVerified=false` 的 JSON。这是明确跳过，不是 GUI 启动通过。
+已重现并修复两个启动问题：
+
+- v0.1.0 ZIP 遗漏 `WeChatFileDock.pri`。从独立解压副本临时移除该文件，重现 `DockWindow.InitializeComponent()` 的 `XamlParseException`，受限错误为 `Cannot locate resource from 'ms-appx:///Views/DockWindow.xaml'.`；恢复 PRI 后正常。发布流程现已强制包含并检查该资源。
+- 原 `AccessibilitySettings.HighContrastChanged` 依赖 UWP CoreWindow，在此桌面会话抛出 `0x80070490`。改用桌面 `ThemeSettings`，并允许可选材质能力失败时回退可读的实色背景。
+
+早期 Session 0 尝试的 native failfast 与上述交互会话错误分别记录。非交互入口继续返回退出码 2 和 `Status=SKIP`；跳过不算通过。GitHub CI 结果应按具体提交查看 [Actions](https://github.com/JackieYangon/wechat-file-dock/actions)。
 
 ## 自动化归档测试
 

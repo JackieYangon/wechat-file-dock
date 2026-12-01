@@ -20,7 +20,7 @@
   <a href="https://github.com/JackieYangon/wechat-file-dock/issues">Feedback</a>
 </p>
 
-> The header is an original interaction concept, not an app screenshot. **v0.1.0 is a prerelease:** building and core tests have passed; actual Windows desktop startup, WeChat drag-and-drop, and clean-machine acceptance remain unverified. See the [validation record](docs/TESTING.md).
+> The header is an original interaction concept, not an app screenshot. **v0.1.0 has a confirmed startup defect; please hold off downloading it.** The v0.1.1 fix is being validated: isolated startup and archive checks now pass in an interactive desktop session; WeChat drag-and-drop, material appearance, and clean-machine acceptance remain unverified. See the [validation record](docs/TESTING.md).
 
 ## Keep files on your computer, and within reach
 
