@@ -24,6 +24,9 @@ public sealed class ArchiveEngine : IAsyncDisposable
     private readonly Dictionary<ReviewOwner,long> _forcedRescans = new(ReviewOwner.Comparer);
     private IReadOnlyList<ReviewOwner>? _loadedReviewOwners;
     private ReviewSnapshot? _shutdownReviewSnapshot;
+    private ReviewSnapshot? _acceptedReviewSnapshot, _dormantReviewSnapshot;
+    private ReviewHandoffState? _unpersistedReviewState;
+    private bool _reviewAcceptanceClosed;
     private bool _acceptEvents=true;
     private long _eventVersion;
     private readonly object _queueLock = new();
@@ -55,8 +58,25 @@ public sealed class ArchiveEngine : IAsyncDisposable
         _log=new RollingLog(Path.Combine(Path.GetDirectoryName(store.DatabasePath)!,"Logs"));
         PathPolicy.Validate(_root,_sources);
     }
+    /// <summary>
+    /// State retained after a failed journal save, including inherited failed state.
+    /// Capture after failed disposal; it is not a snapshot of current running work.
+    /// </summary>
+    public ReviewHandoffState? UnpersistedReviewState { get { lock(_queueLock) return _unpersistedReviewState; } }
+    public void AcceptReviewHandoff(ReviewHandoffState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        lock(_queueLock)
+        {
+            if(_reviewAcceptanceClosed) throw new InvalidOperationException("Review handoff must be accepted before the first Start or Dispose.");
+            var accepted=ReviewHandoffState.Combine(_acceptedReviewSnapshot,state.CopyFor(_store));
+            _acceptedReviewSnapshot=accepted;
+            _unpersistedReviewState=new ReviewHandoffState(_store,accepted);
+        }
+    }
     public async Task StartAsync(bool importExisting = true)
     {
+        lock(_queueLock) _reviewAcceptanceClosed=true;
         if(_started) return;
         _importExisting=importExisting;
         await _store.InitializeAsync();
@@ -66,10 +86,19 @@ public sealed class ArchiveEngine : IAsyncDisposable
         var reviews=await _store.LoadReviewSnapshotAsync(_sources);
         lock(_queueLock)
         {
-            foreach(var intent in reviews.Intents)
+            var activeOwners=reviews.LoadedOwners.ToHashSet(ReviewOwner.Comparer);
+            var acceptedActive=_acceptedReviewSnapshot is null ? null : new ReviewSnapshot(
+                _acceptedReviewSnapshot.LoadedOwners.Where(activeOwners.Contains).ToArray(),
+                _acceptedReviewSnapshot.Intents.Where(intent=>activeOwners.Contains(intent.Owner)).ToArray());
+            var merged=ReviewHandoffState.Combine(reviews,acceptedActive);
+            var dormant=_acceptedReviewSnapshot is null ? null : new ReviewSnapshot(
+                _acceptedReviewSnapshot.LoadedOwners.Where(owner=>!activeOwners.Contains(owner)).ToArray(),
+                _acceptedReviewSnapshot.Intents.Where(intent=>!activeOwners.Contains(intent.Owner)).ToArray());
+            foreach(var intent in merged.Intents)
                 if(intent.Scope==ReviewScope.Source) _forcedRescans[intent.Owner]=++_eventVersion;
                 else RememberReview(intent.Path,(ContentReview)intent.Flags);
-            // An unstarted validation engine, or a failed load, owns no snapshot.
+            // Complete load owns only enabled roots; carried unselected roots stay dormant.
+            _dormantReviewSnapshot=dormant;
             _loadedReviewOwners=reviews.LoadedOwners;
         }
         await RecoverAsync(_stop.Token);
@@ -588,7 +617,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
     public ValueTask DisposeAsync() { lock(_disposeLock) return new ValueTask(_disposeTask ??= DisposeCoreAsync()); }
     private async Task DisposeCoreAsync()
     {
-        lock(_queueLock) _acceptEvents=false;
+        lock(_queueLock) { _acceptEvents=false; _reviewAcceptanceClosed=true; }
         _stop.Cancel();
         try
         {
@@ -604,12 +633,28 @@ public sealed class ArchiveEngine : IAsyncDisposable
                 {
                     var intents=_unverifiedEvents.Select(p=>new ReviewIntent(OwnerForPath(p.Key),ReviewScope.Path,p.Key,(ReviewFlags)p.Value.Review))
                         .Concat(_forcedRescans.Keys.Select(owner=>new ReviewIntent(owner,ReviewScope.Source,"",ReviewFlags.Content))).ToArray();
-                    _shutdownReviewSnapshot=new ReviewSnapshot(_loadedReviewOwners.ToArray(),intents);
+                    _shutdownReviewSnapshot=ReviewHandoffState.Combine(
+                        new ReviewSnapshot(_loadedReviewOwners.ToArray(),intents),_dormantReviewSnapshot);
+                }
+                else if(_acceptedReviewSnapshot is not null)
+                    _shutdownReviewSnapshot=ReviewHandoffState.Combine(_acceptedReviewSnapshot);
+            }
+            // Only the actual save failure produces a new complete handoff token.
+            // Unknown failures before quiescence do not fabricate a current snapshot.
+            if(_shutdownReviewSnapshot is not null)
+            {
+                try { await _store.ReplaceReviewSnapshotAsync(_shutdownReviewSnapshot); }
+                catch
+                {
+                    lock(_queueLock) _unpersistedReviewState=new ReviewHandoffState(_store,_shutdownReviewSnapshot);
+                    throw;
+                }
+                lock(_queueLock)
+                {
+                    _unpersistedReviewState=null;
+                    _acceptedReviewSnapshot=null; _dormantReviewSnapshot=null;
                 }
             }
-            // Use a non-cancelled store transaction after quiescing. A failed save
-            // keeps the old journal and surfaces the error; it is never a success.
-            if(_shutdownReviewSnapshot is not null) await _store.ReplaceReviewSnapshotAsync(_shutdownReviewSnapshot);
         }
         finally
         {

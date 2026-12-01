@@ -34,7 +34,7 @@ internal static class Program
         {
             foreach (var name in new[] { "readonly-save", "engine-start", "paused-rollback", "first-setup", "status-state",
                 "invalid-settings", "locked-settings", "offline-settings", "missing-settings", "source-identity",
-                "geometry-success", "geometry-rollback", "geometry-paused-rollback", "geometry-rollback-unchanged", "geometry-early-await", "paused-save" })
+                "geometry-success", "geometry-rollback", "geometry-paused-rollback", "geometry-rollback-unchanged", "geometry-early-await", "paused-save", "journal-handoff", "journal-handoff-cleanup" })
             {
                 var directory = Path.Combine(fixtureRoot, name);
                 Directory.CreateDirectory(directory);
@@ -66,7 +66,7 @@ internal static class Program
                 Require(child.ExitCode == 0, name + " child failed with exit " + child.ExitCode);
                 Console.WriteLine("PASS " + name);
             }
-            Console.WriteLine("PASS 16 isolated service scenarios; real settings files, SQLite and filesystem watchers.");
+            Console.WriteLine("PASS 18 isolated service scenarios; real settings files, SQLite and filesystem watchers.");
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine("FAIL " + ex); return 1; }
@@ -108,6 +108,8 @@ internal static class Program
                 case "geometry-rollback-unchanged": await SettingsGeometryRegression.RunAsync(root, token, "rollback-unchanged"); break;
                 case "geometry-early-await": await SettingsGeometryRegression.RunAsync(root, token, "early-await"); break;
                 case "paused-save": await PausedSettingsRegression.RunAsync(root); break;
+                case "journal-handoff": await ReviewHandoffRegression.FailedPreviousSaveAsync(root); break;
+                case "journal-handoff-cleanup": await ReviewHandoffRegression.SuccessfulRecoveryCleanupAsync(root); break;
                 default: throw new ArgumentException("Unknown isolated test case.");
             }
             return 0;

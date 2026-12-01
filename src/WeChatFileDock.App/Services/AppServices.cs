@@ -5,6 +5,8 @@ namespace WeChatFileDock.App.Services;
 public sealed class AppServices : IAsyncDisposable
 {
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
+    private readonly List<ReviewHandoffState> _pendingReviewHandoffs = [];
+    private readonly Dictionary<ArchiveEngine,List<ReviewHandoffState>> _acceptedReviewHandoffs = [];
     private bool _disposed;
     public DockSettings Settings { get; private set; } = SettingsStore.Load();
     public ArchiveStore Store { get; } = new(Path.Combine(SettingsStore.DataDirectory, "index.sqlite"));
@@ -69,7 +71,7 @@ public sealed class AppServices : IAsyncDisposable
             SettingsStore.Save(settings);
             try
             {
-                if (previousEngine is not null) await previousEngine.DisposeAsync();
+                if (previousEngine is not null) await DisposeEngineAsync(previousEngine);
                 Engine = null;
                 await RestartEngineAsync(settings, wasPaused);
 
@@ -85,9 +87,11 @@ public sealed class AppServices : IAsyncDisposable
                 var rollbackErrors = new List<Exception>();
                 var failedEngine = Engine;
                 Engine = null;
-                if (failedEngine is not null)
+                // A predecessor whose Dispose failed is already stopped and its
+                // failed snapshot was captured. Do not count that same task twice.
+                if (failedEngine is not null && !ReferenceEquals(failedEngine, previousEngine))
                 {
-                    try { await failedEngine.DisposeAsync(); }
+                    try { await DisposeEngineAsync(failedEngine); }
                     catch (Exception cleanupError) { rollbackErrors.Add(cleanupError); }
                 }
                 Settings = previousSettings;
@@ -111,6 +115,10 @@ public sealed class AppServices : IAsyncDisposable
                         {
                             // A cancelled first baseline was intentionally not monitoring.
                             Engine = CreateEngine(previousSettings);
+                            var accepted = AcceptPendingReviews(Engine);
+                            // This deliberately unstarted engine is now the carrier;
+                            // Core saves its accepted snapshot even without Start.
+                            ReleaseAcceptedReviews(accepted);
                             if (wasPaused) Engine.Pause();
                         }
                     }
@@ -121,7 +129,7 @@ public sealed class AppServices : IAsyncDisposable
                         Engine = null;
                         if (recoveryEngine is not null)
                         {
-                            try { await recoveryEngine.DisposeAsync(); }
+                            try { await DisposeEngineAsync(recoveryEngine); }
                             catch (Exception cleanupError) { rollbackErrors.Add(cleanupError); }
                         }
                     }
@@ -160,9 +168,44 @@ public sealed class AppServices : IAsyncDisposable
     {
         var engine = CreateEngine(settings);
         Engine = engine;
+        var accepted = AcceptPendingReviews(engine);
         if (paused) engine.Pause();
         await Task.Run(() => engine.StartAsync(settings.ImportExisting));
+        // Acceptance alone is not a successful startup. Keep the service's
+        // references until this await has returned, including partial failures.
+        ReleaseAcceptedReviews(accepted);
         Changed?.Invoke(this, EventArgs.Empty);
+    }
+    private ReviewHandoffState[] AcceptPendingReviews(ArchiveEngine engine)
+    {
+        var accepted = _pendingReviewHandoffs.ToArray();
+        foreach (var state in accepted)
+        {
+            engine.AcceptReviewHandoff(state);
+            if (!_acceptedReviewHandoffs.TryGetValue(engine, out var owned))
+                _acceptedReviewHandoffs.Add(engine, owned = []);
+            owned.Add(state);
+        }
+        return accepted;
+    }
+    private void ReleaseAcceptedReviews(IEnumerable<ReviewHandoffState> accepted)
+    {
+        foreach (var state in accepted) _pendingReviewHandoffs.Remove(state);
+    }
+    private async Task DisposeEngineAsync(ArchiveEngine engine)
+    {
+        bool saved = false;
+        try { await engine.DisposeAsync(); saved = true; }
+        finally
+        {
+            var state = engine.UnpersistedReviewState;
+            // Successful cleanup after a failed Start may have saved newer
+            // requests too. Never let its old accepted token overwrite that
+            // complete snapshot through a later service-only carrier.
+            if ((saved || state is not null) && _acceptedReviewHandoffs.Remove(engine, out var accepted))
+                ReleaseAcceptedReviews(accepted);
+            if (state is not null && !_pendingReviewHandoffs.Contains(state)) _pendingReviewHandoffs.Add(state);
+        }
     }
     public void TogglePause()
     {
@@ -179,7 +222,23 @@ public sealed class AppServices : IAsyncDisposable
         // Cancellation is immediate even when an initial baseline holds the lifecycle lock.
         Engine?.CancelScan();
         await _lifecycle.WaitAsync();
-        try { if (_disposed) return; _disposed = true; if (Engine is not null) await Engine.DisposeAsync(); Engine = null; }
+        try
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (Engine is not null) { await DisposeEngineAsync(Engine); Engine = null; }
+            if (_pendingReviewHandoffs.Count > 0)
+            {
+                // Recovery startup may have failed before a replacement existed.
+                // A stopped carrier performs the real save without starting work
+                // or requiring the old/candidate source configuration to be valid.
+                var carrier = new ArchiveEngine(Store, Path.GetDirectoryName(Store.DatabasePath)!, []);
+                Engine = carrier;
+                AcceptPendingReviews(carrier);
+                await DisposeEngineAsync(carrier);
+                Engine = null;
+            }
+        }
         finally { _lifecycle.Release(); }
     }
 }
