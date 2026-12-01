@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.UI.Xaml;
 using WeChatFileDock.App.Native;
 using WeChatFileDock.App.Services;
@@ -14,13 +12,12 @@ public partial class App : Application
     private ManagerWindow? _manager;
     private SettingsWindow? _settingsWindow;
     private TrayService? _tray;
-    private Mutex? _instanceMutex;
-    private bool _ownsInstanceMutex;
-    private EventWaitHandle? _activation;
+    private readonly EventWaitHandle _activation;
     private RegisteredWaitHandle? _activationWait;
     private bool _exiting;
-    public App()
+    public App(EventWaitHandle activation)
     {
+        _activation = activation;
         InitializeComponent();
         UnhandledException += (_, e) => StartupFailure.Report(e.Exception, "Unhandled UI error", showDialog: !Environment.GetCommandLineArgs().Contains("--smoke-test"));
     }
@@ -28,10 +25,6 @@ public partial class App : Application
     {
         try
         {
-            var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(SettingsStore.DataDirectory.ToUpperInvariant())))[..20];
-            _instanceMutex = new Mutex(true, @"Local\WeChatFileDock-" + key, out _ownsInstanceMutex);
-            _activation = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\WeChatFileDock-Activate-" + key);
-            if (!_ownsInstanceMutex) { _activation.Set(); _activation.Dispose(); _instanceMutex.Dispose(); Exit(); return; }
             _services = new AppServices();
             _dock = new DockWindow(_services);
             _activationWait = ThreadPool.RegisterWaitForSingleObject(_activation, (_, _) => _dock.DispatcherQueue.TryEnqueue(() => _dock.ShowDock()), null, Timeout.Infinite, false);
@@ -144,7 +137,8 @@ public partial class App : Application
         _dock.HideDock();
         var duplicateStart = new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true };
         duplicateStart.ArgumentList.Add("--data-dir");
-        duplicateStart.ArgumentList.Add(SettingsStore.DataDirectory);
+        // A trailing separator still names the same profile and must not bypass the mutex.
+        duplicateStart.ArgumentList.Add(Path.TrimEndingDirectorySeparator(SettingsStore.DataDirectory) + Path.DirectorySeparatorChar);
         using (var duplicate = System.Diagnostics.Process.Start(duplicateStart) ?? throw new IOException("Could not start duplicate-instance probe."))
         using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
         {
@@ -201,11 +195,9 @@ public partial class App : Application
         _exiting = true;
         try { if (_services is not null) await _services.DisposeAsync(); }
         catch (Exception ex) { Diagnostics.Write("Shutdown failed", ex); }
-        _activationWait?.Unregister(null); _activation?.Dispose(); _tray?.Dispose();
+        _activationWait?.Unregister(null); _tray?.Dispose();
         _settingsWindow?.Close(); _manager?.Close();
         if (_dock is not null) { _dock.AllowClose = true; _dock.Close(); }
-        if (_ownsInstanceMutex) { _instanceMutex?.ReleaseMutex(); _ownsInstanceMutex = false; }
-        _instanceMutex?.Dispose();
         Exit();
     }
 }

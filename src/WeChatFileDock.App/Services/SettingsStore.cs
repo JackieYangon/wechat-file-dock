@@ -30,8 +30,10 @@ public static class SettingsStore
     {
         var args = Environment.GetCommandLineArgs();
         var i = Array.IndexOf(args, "--data-dir");
-        return i >= 0 && i + 1 < args.Length ? Path.GetFullPath(args[i + 1])
+        var directory = i >= 0 && i + 1 < args.Length ? Path.GetFullPath(args[i + 1])
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WeChatFileDock");
+        // The single-instance identity must match for equivalent directory spellings.
+        return Path.TrimEndingDirectorySeparator(directory);
     }
     public static DockSettings Load()
     {

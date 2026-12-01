@@ -1,4 +1,6 @@
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
 using WeChatFileDock.App.Services;
 
 namespace WeChatFileDock.App;
@@ -23,7 +25,21 @@ internal static class Program
                 return 2;
             }
             if (args.Contains("--smoke-test") && !args.Contains("--data-dir")) return 1;
-            return StartUi();
+            var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(SettingsStore.DataDirectory.ToUpperInvariant())))[..20];
+            using var mutex = new Mutex(true, @"Local\WeChatFileDock-" + key, out var primary);
+            try
+            {
+                using var activation = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\WeChatFileDock-Activate-" + key);
+                Diagnostics.Write($"Instance gate; process={Environment.ProcessId}; owner={primary}; profile={key}");
+                if (!primary)
+                {
+                    activation.Set();
+                    Diagnostics.Write("Existing instance signaled; secondary process exits before WinUI initialization");
+                    return 0;
+                }
+                return StartUi(activation);
+            }
+            finally { if (primary) mutex.ReleaseMutex(); }
         }
         catch (Exception ex) { StartupFailure.Report(ex, "Application bootstrap failed", showDialog: !args.Contains("--smoke-test")); return 1; }
     }
@@ -45,7 +61,7 @@ internal static class Program
         catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException) { return false; }
     }
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static int StartUi()
+    private static int StartUi(EventWaitHandle activation)
     {
         WinRT.ComWrappersSupport.InitializeComWrappers();
         Diagnostics.Write("ComWrappers initialized; entering Application.Start");
@@ -53,9 +69,10 @@ internal static class Program
         {
             Diagnostics.Write("WinUI dispatcher created");
             SynchronizationContext.SetSynchronizationContext(new Microsoft.UI.Dispatching.DispatcherQueueSynchronizationContext(Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread()));
-            _ = new App();
+            _ = new App(activation);
             Diagnostics.Write("Application resources loaded");
         });
+        Diagnostics.Write("WinUI application loop stopped");
         return Environment.ExitCode;
     }
 }
