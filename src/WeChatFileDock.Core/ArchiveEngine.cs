@@ -21,7 +21,9 @@ public sealed class ArchiveEngine : IAsyncDisposable
     private readonly object _scanStateLock = new();
     private CancellationTokenSource? _activeScan;
     private ScanProgress _currentProgress = new(0,null,false);
+    private string _sourceWarning = "";
     public ScanProgress CurrentScanProgress => Volatile.Read(ref _currentProgress);
+    public string SourceWarning => Volatile.Read(ref _sourceWarning);
     public bool IsRunning => _started && !_stop.IsCancellationRequested;
     private volatile bool _paused;
     private bool _started;
@@ -91,6 +93,15 @@ public sealed class ArchiveEngine : IAsyncDisposable
     private void Report(string message) => StatusChanged?.Invoke(this,message);
     private void ReportProgress(ScanProgress progress) { Volatile.Write(ref _currentProgress,progress); ScanProgressChanged?.Invoke(this,progress); }
     public void CancelScan() { lock(_scanStateLock) _activeScan?.Cancel(); }
+    private void UpdateSourceWarning(int unavailable,int accessFailures,int baselinePending,bool completeScan)
+    {
+        var problems=new List<string>();
+        if(unavailable>0) problems.Add($"{unavailable} 个来源暂不可用");
+        if(accessFailures>0) problems.Add($"{accessFailures} 处路径访问失败，请检查权限或日志");
+        if(baselinePending>0) problems.Add($"{baselinePending} 个来源尚未完成已有文件记录，暂不导入");
+        // An interrupted scan cannot establish that a previously unavailable source is healthy.
+        if(completeScan || problems.Count>0) Volatile.Write(ref _sourceWarning,string.Join("；",problems));
+    }
     private async Task<bool> EnsureBaselineAsync(SourceFolder source,Action discovered,CancellationToken ct)
     {
         if(_importExisting || await _store.HasBaselineAsync(source)) return true;
@@ -125,7 +136,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
         var ct=linked.Token;
         if(!await _scanGate.WaitAsync(0,ct)) { Report("已有扫描正在进行。"); return; }
         lock(_scanStateLock) _activeScan=linked;
-        int count=0;
+        int count=0,unavailable=0,accessFailures=0,baselinePending=0;
         try
         {
             ReportProgress(new(0,null,true)); Report("正在扫描来源目录…");
@@ -136,26 +147,28 @@ public sealed class ArchiveEngine : IAsyncDisposable
                 foreach(var source in _sources)
                 {
                     ct.ThrowIfCancellationRequested();
-                    if(!Directory.Exists(source.Path)) { EnsureWatcher(source); Report("来源目录暂不可用，请检查磁盘或重新检测；已有归档仍可使用。"); continue; }
+                    if(!Directory.Exists(source.Path)) { unavailable++; EnsureWatcher(source); Report("来源目录暂不可用，请检查磁盘或重新检测；已有归档仍可使用。"); continue; }
                     int baselineCount=0;
                     if(!await EnsureBaselineAsync(source, () => {
                         if(++baselineCount % 100 == 0) { ReportProgress(new(baselineCount,null,true)); Report($"正在记录已有文件：{baselineCount} 个…"); }
-                    },ct)) continue;
+                    },ct)) { baselinePending++; continue; }
                     ct.ThrowIfCancellationRequested();
                     // Install the watcher only after this source has a durable baseline.
                     // The full scan then covers files arriving during watcher setup.
                     EnsureWatcher(source);
-                    foreach(var file in PathPolicy.EnumerateFiles(source.Path,ex=>{_log.Write("扫描目录失败",ex); Report("部分目录无法访问，请查看日志或重新选择来源。");},ct))
+                    foreach(var file in PathPolicy.EnumerateFiles(source.Path,ex=>{accessFailures++; _log.Write("扫描目录失败",ex); Report("部分目录无法访问，请查看日志或重新选择来源。");},ct))
                     {
                         await EnqueueAsync(file,source.Id,ct);
                         if(++count % 100 == 0) { ReportProgress(new(count,null,true)); Report($"正在扫描：发现 {count} 个文件，等待归档 {PendingCount} 个…"); }
                     }
                 }
             },ct);
-            Report($"扫描完成：发现 {count} 个文件，等待归档 {PendingCount} 个。");
+            UpdateSourceWarning(unavailable,accessFailures,baselinePending,true);
+            Report(SourceWarning.Length==0 ? $"扫描完成：发现 {count} 个文件，等待归档 {PendingCount} 个。"
+                : $"扫描部分完成：发现 {count} 个文件，等待归档 {PendingCount} 个。{SourceWarning}。");
         }
-        catch(OperationCanceledException) { Report("扫描已取消；已入队的任务将继续处理。"); }
-        catch(Exception ex) { _log.Write("扫描失败",ex); Report("扫描未完成，请检查来源权限并重试。"); }
+        catch(OperationCanceledException) { UpdateSourceWarning(unavailable,accessFailures,baselinePending,false); Report("扫描已取消；已入队的任务将继续处理。"); }
+        catch(Exception ex) { UpdateSourceWarning(unavailable,accessFailures,baselinePending,false); _log.Write("扫描失败",ex); Report("扫描未完成，请检查来源权限并重试。"); }
         finally { lock(_scanStateLock) if(ReferenceEquals(_activeScan,linked)) _activeScan=null; ReportProgress(new(count,null,false)); _scanGate.Release(); }
     }
     private void Enqueue(string path,string sourceId)

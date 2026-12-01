@@ -10,7 +10,21 @@ public sealed class AppServices : IAsyncDisposable
     public ArchiveStore Store { get; } = new(Path.Combine(SettingsStore.DataDirectory, "index.sqlite"));
     public ArchiveEngine? Engine { get; private set; }
     public bool IsInitialized { get; private set; }
-    public string Status { get; private set; } = "选择来源目录，开始保留文件";
+    private string _status = "选择来源目录，开始保留文件";
+    public string Status
+    {
+        get
+        {
+            var status = _status;
+            var engine = Engine;
+            var warning = engine?.SourceWarning;
+            if (!string.IsNullOrEmpty(warning) && !status.Contains(warning, StringComparison.Ordinal)) status += " · " + warning;
+            if (engine?.IsPaused == true && !status.StartsWith("已暂停归档", StringComparison.Ordinal) && !status.Contains("归档保持暂停", StringComparison.Ordinal))
+                status = "已暂停归档 · " + status;
+            return status;
+        }
+        private set => _status = value;
+    }
     public event EventHandler? Changed;
     public event EventHandler? SettingsChanged;
     public async Task InitializeAsync()
@@ -36,7 +50,7 @@ public sealed class AppServices : IAsyncDisposable
             await using (var validation = new ArchiveEngine(Store, settings.ArchiveRoot, enabled, settings.Categories)) { }
             var previousSettings = Settings;
             var previousEngine = Engine;
-            var previousStatus = Status;
+            var previousStatus = _status;
             var wasRunning = previousEngine?.IsRunning == true;
             var wasPaused = previousEngine?.IsPaused == true;
             var snapshot = SettingsStore.CaptureSnapshot();
@@ -132,8 +146,6 @@ public sealed class AppServices : IAsyncDisposable
     {
         if (Engine is null || _disposed) return;
         if (Engine.IsPaused) Engine.Resume(); else Engine.Pause();
-        Status = Engine.IsPaused ? "已暂停归档 · 已存文件仍可使用" : "正在监控来源目录";
-        Changed?.Invoke(this, EventArgs.Empty);
     }
     public async Task ScanAsync(CancellationToken cancellationToken = default)
     {

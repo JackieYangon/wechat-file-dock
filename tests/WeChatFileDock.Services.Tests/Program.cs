@@ -29,7 +29,7 @@ internal static class Program
         Directory.CreateDirectory(fixtureRoot);
         try
         {
-            foreach (var name in new[] { "readonly-save", "engine-start", "paused-rollback", "first-setup" })
+            foreach (var name in new[] { "readonly-save", "engine-start", "paused-rollback", "first-setup", "status-state" })
             {
                 var directory = Path.Combine(fixtureRoot, name);
                 Directory.CreateDirectory(directory);
@@ -60,7 +60,7 @@ internal static class Program
                 Require(child.ExitCode == 0, name + " child failed with exit " + child.ExitCode);
                 Console.WriteLine("PASS " + name);
             }
-            Console.WriteLine("PASS 4 isolated service scenarios; real settings files, SQLite and filesystem watchers.");
+            Console.WriteLine("PASS 5 isolated service scenarios; real settings files, SQLite and filesystem watchers.");
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine("FAIL " + ex); return 1; }
@@ -90,6 +90,7 @@ internal static class Program
                 case "engine-start": await EngineStartupFailureAsync(root, paused: false); break;
                 case "paused-rollback": await EngineStartupFailureAsync(root, paused: true); break;
                 case "first-setup": await FirstSetupFailureAsync(root); break;
+                case "status-state": await PersistentStatusAsync(root); break;
                 default: throw new ArgumentException("Unknown isolated test case.");
             }
             return 0;
@@ -183,6 +184,51 @@ internal static class Program
         Require(services.Settings.SetupComplete && SettingsStore.Load().SetupComplete && changes == 1,
             "A valid retry after first-setup failure did not commit normally.");
         await AssertWatchingAsync(services, candidate, "after-first-setup-retry.txt");
+    }
+
+    private static async Task PersistentStatusAsync(string root)
+    {
+        await using var services = new AppServices();
+        await services.InitializeAsync();
+        var settings = CreateSettings(root, "status");
+        var offline = Path.Combine(root, "offline-source");
+        settings.Sources.Add(new SourceFolder("offline", offline, "Isolated missing source"));
+        await services.ApplyAsync(settings);
+        var wait = Stopwatch.StartNew();
+        while (services.Engine!.CurrentScanProgress.IsScanning && wait.Elapsed < TimeSpan.FromSeconds(5)) await Task.Delay(10);
+        Require(!services.Engine.CurrentScanProgress.IsScanning, "Initial status scan did not finish.");
+        var events = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        services.Changed += (_, _) => events.Enqueue(services.Status);
+
+        await services.ScanAsync();
+        Require(events.Any(s => s.Contains("来源目录暂不可用")) && services.Status.Contains("1 个来源暂不可用") && services.Status.Contains("扫描部分完成"),
+            "Scan completion hid an unavailable source.");
+        Console.WriteLine("OFFLINE_FINAL " + services.Status);
+
+        services.TogglePause(); events.Clear();
+        await services.ScanAsync();
+        Require(services.Engine.IsPaused && events.Count > 0 && events.All(s => s.Contains("已暂停归档")),
+            "A scanning status event hid the current pause state.");
+        Require(events.All(s => s.IndexOf("已暂停归档", StringComparison.Ordinal) == s.LastIndexOf("已暂停归档", StringComparison.Ordinal)),
+            "Pause status was prefixed more than once.");
+        Require(services.Status.Contains("1 个来源暂不可用"), "Paused scanning hid the unavailable source.");
+        Console.WriteLine("PAUSED_FINAL " + services.Status);
+
+        services.TogglePause();
+        Require(!services.Engine.IsPaused && !services.Status.Contains("暂停") && services.Status.Contains("1 个来源暂不可用"),
+            "Resuming retained a stale pause status or lost an unresolved source warning.");
+        await AssertWatchingAsync(services, settings, "after-status-resume.txt");
+        Require(services.Status.Contains("after-status-resume.txt") && services.Status.Contains("1 个来源暂不可用"),
+            "A new archive event froze an old status or hid an unresolved source warning.");
+
+        services.TogglePause(); Directory.CreateDirectory(offline);
+        await services.ScanAsync();
+        Require(services.Engine.SourceWarning.Length == 0 && !services.Status.Contains("不可用") && services.Status.Contains("已暂停归档"),
+            "Healthy scanning did not clear stale source warnings while preserving pause state.");
+        services.TogglePause();
+        Require(!services.Status.Contains("暂停") && !services.Status.Contains("不可用") && services.Status.Contains("已恢复归档"),
+            "Resuming a healthy source retained an old warning or pause message.");
+        Console.WriteLine("RECOVERED_FINAL " + services.Status);
     }
 
     private static DockSettings CreateSettings(string root, string name)

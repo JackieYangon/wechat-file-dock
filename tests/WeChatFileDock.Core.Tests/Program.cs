@@ -27,6 +27,7 @@ var tests=new List<(string Name,Func<Task> Run)>
     ("first offline source establishes opt-out baseline before monitoring",FirstOfflineBaseline),
     ("returning source with baseline imports files received while offline",EstablishedBaselineOfflineReturn),
     ("cancelling a scan keeps later sources monitored",CancelledScanKeepsOtherWatchers),
+    ("scan summaries retain access failures until a healthy rescan",ScanFailureSummary),
     ("crash during copy cleans uncommitted staging",()=>CrashRecovery("copy")),
     ("crash after durable journal recovers without source",()=>CrashRecovery("prepared")),
     ("crash after rename commits index without duplicate",()=>CrashRecovery("renamed")),
@@ -297,6 +298,24 @@ static async Task CancelledScanKeepsOtherWatchers()
     await WaitUntil(()=>Task.FromResult(cancelled && !engine.CurrentScanProgress.IsScanning),"multi-source startup scan cancellation");
     await File.WriteAllTextAsync(Path.Combine(later,"new-after-cancel.txt"),"still monitored");
     await WaitUntil(async()=> (await f.Store.QueryAsync(new ArchiveQuery(SourceId:"later"))).Any(r=>r.Status=="Archived"),"later source watcher after cancellation");
+}
+static async Task ScanFailureSummary()
+{
+    await using var f=await Fixture.Create();
+    for(int i=0;i<100;i++) await f.Write($"item-{i}.txt","file");
+    await f.Write("nested/inside.txt","nested file");
+    string nested=Path.Combine(f.Source,"nested"),unavailable=Path.Combine(f.Root,"unavailable-nested");
+    bool moved=false;
+    string lastStatus="";
+    f.Engine.StatusChanged+=(_,status)=>lastStatus=status;
+    f.Engine.ScanProgressChanged+=(_,p)=>{
+        if(p.IsScanning && p.Discovered>=100 && !moved) { Directory.Move(nested,unavailable); moved=true; }
+    };
+    await f.Engine.ScanAsync();
+    Check(moved && lastStatus.Contains("扫描部分完成") && lastStatus.Contains("1 处路径访问失败"),"Ordinary scan completion hid a directory access failure");
+    Check(f.Engine.SourceWarning.Contains("路径访问失败"),"Scan did not retain its source warning");
+    Directory.Move(unavailable,nested); await f.Engine.ScanAsync();
+    Check(f.Engine.SourceWarning.Length==0 && lastStatus.StartsWith("扫描完成") && !lastStatus.Contains("访问失败"),"A healthy complete scan retained stale source warnings");
 }
 static async Task CrashChild(string phase,string root)
 {
