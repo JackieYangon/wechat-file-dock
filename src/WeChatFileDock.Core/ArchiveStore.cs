@@ -56,9 +56,90 @@ public sealed class ArchiveStore
             CREATE INDEX IF NOT EXISTS baseline_windows_path ON baseline_sources(id,path COLLATE WFD_PATH);
             CREATE INDEX IF NOT EXISTS first_seen_windows_path ON first_seen(source_id,path COLLATE WFD_PATH,ticks);
             CREATE TABLE IF NOT EXISTS source_roots(path TEXT PRIMARY KEY COLLATE NOCASE,source_id TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS review_intents (
+              source_id TEXT NOT NULL, source_root TEXT NOT NULL COLLATE WFD_PATH,
+              scope INTEGER NOT NULL, path TEXT NOT NULL COLLATE WFD_PATH, flags INTEGER NOT NULL,
+              PRIMARY KEY(source_id,source_root,scope,path),
+              CHECK ((scope=0 AND path='' AND flags=1) OR (scope=1 AND path<>'' AND flags IN (1,3))));
             """);
         await cmd.ExecuteNonQueryAsync(); return true;
     });
+    internal Task<ReviewSnapshot> LoadReviewSnapshotAsync(IReadOnlyList<SourceFolder> sources)
+    {
+        // Offline enabled roots still own their journal. Do not derive ownership
+        // from watcher installation or Directory.Exists.
+        var owners=sources.Where(source=>source.Enabled)
+            .Select(source=>NormalizeReviewOwner(new(source.Id,source.Path)))
+            .Distinct(ReviewOwner.Comparer).ToArray();
+        return Run(async c =>
+        {
+            using var transaction=c.BeginTransaction();
+            var intents=new List<ReviewIntent>();
+            foreach(var owner in owners)
+            {
+                using var command=Command(c,"SELECT scope,path,flags FROM review_intents WHERE source_id=$id AND source_root=$root COLLATE WFD_PATH",
+                    ("$id",owner.SourceId),("$root",owner.SourceRoot));
+                command.Transaction=transaction;
+                using var reader=await command.ExecuteReaderAsync();
+                while(await reader.ReadAsync())
+                    intents.Add(NormalizeReviewIntent(new(owner,(ReviewScope)reader.GetInt32(0),reader.GetString(1),(ReviewFlags)reader.GetInt32(2))));
+            }
+            await transaction.CommitAsync();
+            return new ReviewSnapshot(owners,intents.ToArray());
+        });
+    }
+    internal Task ReplaceReviewSnapshotAsync(ReviewSnapshot snapshot)
+    {
+        // Validate and copy the entire attempted snapshot before any DELETE. The
+        // transaction then replaces only owners this engine successfully loaded.
+        var owners=snapshot.LoadedOwners.Select(NormalizeReviewOwner).Distinct(ReviewOwner.Comparer).ToArray();
+        var owned=new HashSet<ReviewOwner>(owners,ReviewOwner.Comparer);
+        var intents=snapshot.Intents.Select(NormalizeReviewIntent).ToArray();
+        if(intents.Any(intent=>!owned.Contains(intent.Owner)))
+            throw new ArgumentException("复核意图不属于本次已加载的来源。",nameof(snapshot));
+        if(owners.Length==0) return Task.CompletedTask;
+        return Run(async c =>
+        {
+            using var transaction=c.BeginTransaction();
+            foreach(var owner in owners)
+            {
+                using var remove=Command(c,"DELETE FROM review_intents WHERE source_id=$id AND source_root=$root COLLATE WFD_PATH",
+                    ("$id",owner.SourceId),("$root",owner.SourceRoot));
+                remove.Transaction=transaction; await remove.ExecuteNonQueryAsync();
+            }
+            foreach(var intent in intents)
+            {
+                using var insert=Command(c,"""
+                    INSERT INTO review_intents(source_id,source_root,scope,path,flags) VALUES($id,$root,$scope,$path,$flags)
+                    ON CONFLICT(source_id,source_root,scope,path) DO UPDATE SET flags=review_intents.flags | excluded.flags;
+                    """,("$id",intent.Owner.SourceId),("$root",intent.Owner.SourceRoot),("$scope",(int)intent.Scope),("$path",intent.Path),("$flags",(int)intent.Flags));
+                insert.Transaction=transaction; await insert.ExecuteNonQueryAsync();
+            }
+            await transaction.CommitAsync(); return true;
+        });
+    }
+    private static ReviewOwner NormalizeReviewOwner(ReviewOwner owner)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(owner.SourceId);
+        return owner with { SourceRoot=PathPolicy.Normalize(owner.SourceRoot) };
+    }
+    private static ReviewIntent NormalizeReviewIntent(ReviewIntent intent)
+    {
+        var owner=NormalizeReviewOwner(intent.Owner);
+        if(intent.Scope==ReviewScope.Source)
+        {
+            if(intent.Path!="" || intent.Flags!=ReviewFlags.Content)
+                throw new ArgumentException("来源级复核只能保存完整来源的内容复核请求。",nameof(intent));
+            return intent with { Owner=owner };
+        }
+        if(intent.Scope!=ReviewScope.Path || !Path.IsPathFullyQualified(intent.Path) ||
+            (intent.Flags!=ReviewFlags.Content && intent.Flags!=(ReviewFlags.Content|ReviewFlags.ChangedSinceBaseline)))
+            throw new ArgumentException("路径复核的范围、标志或路径无效。",nameof(intent));
+        var path=PathPolicy.Normalize(intent.Path);
+        if(!PathPolicy.IsWithin(path,owner.SourceRoot))
+            throw new ArgumentException("复核路径不在指定来源内。",nameof(intent));
+        return intent with { Owner=owner,Path=path };
+    }
     /// <summary>
     /// Keeps a folder's identity across discovery, manual selection and removal/re-addition.
     /// Old aliases are migrated as metadata only; archived files and ignore/baseline states remain intact.

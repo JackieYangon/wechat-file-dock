@@ -12,6 +12,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
     private readonly RollingLog _log;
     private readonly Channel<(string Path, string SourceId)> _queue = Channel.CreateBounded<(string,string)>(new BoundedChannelOptions(4096) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
     [Flags] private enum ContentReview { None=0, Content=1, ChangedSinceBaseline=2 }
+    private enum ReviewOutcome { Covered, ContentVerified, RetryPending }
     private sealed class PendingWork
     {
         public long EventVersion;
@@ -20,7 +21,10 @@ public sealed class ArchiveEngine : IAsyncDisposable
     }
     private readonly Dictionary<string,PendingWork> _pending = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string,(ContentReview Review,long Version)> _unverifiedEvents = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string,long> _forcedRescans = new(StringComparer.Ordinal);
+    private readonly Dictionary<ReviewOwner,long> _forcedRescans = new(ReviewOwner.Comparer);
+    private IReadOnlyList<ReviewOwner>? _loadedReviewOwners;
+    private ReviewSnapshot? _shutdownReviewSnapshot;
+    private bool _acceptEvents=true;
     private long _eventVersion;
     private readonly object _queueLock = new();
     private readonly SemaphoreSlim _copyGate = new(1,1);
@@ -46,7 +50,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
     public ArchiveEngine(ArchiveStore store, string archiveRoot, IReadOnlyList<SourceFolder> sources,
         IEnumerable<FileCategory>? categories = null, ArchiveOptions? options = null)
     {
-        _store=store; _root=PathPolicy.Normalize(archiveRoot); _sources=sources.Where(s=>s.Enabled).ToArray();
+        _store=store; _root=PathPolicy.Normalize(archiveRoot); _sources=sources.Where(s=>s.Enabled).Select(s=>s with { Path=PathPolicy.Normalize(s.Path) }).ToArray();
         _categories=(categories ?? Enum.GetValues<FileCategory>()).ToHashSet(); _options=options ?? new();
         _log=new RollingLog(Path.Combine(Path.GetDirectoryName(store.DatabasePath)!,"Logs"));
         PathPolicy.Validate(_root,_sources);
@@ -59,6 +63,15 @@ public sealed class ArchiveEngine : IAsyncDisposable
         Directory.CreateDirectory(_root); PathPolicy.Validate(_root,_sources);
         await _store.RegisterArchiveRootAsync(_root);
         foreach(var priorRoot in await _store.ArchiveRootsAsync()) PathPolicy.Validate(priorRoot,_sources);
+        var reviews=await _store.LoadReviewSnapshotAsync(_sources);
+        lock(_queueLock)
+        {
+            foreach(var intent in reviews.Intents)
+                if(intent.Scope==ReviewScope.Source) _forcedRescans[intent.Owner]=++_eventVersion;
+                else RememberReview(intent.Path,(ContentReview)intent.Flags);
+            // An unstarted validation engine, or a failed load, owns no snapshot.
+            _loadedReviewOwners=reviews.LoadedOwners;
+        }
         await RecoverAsync(_stop.Token);
         // Baseline before watchers, then a full scan catches files arriving during watcher setup.
         if(!importExisting)
@@ -166,8 +179,10 @@ public sealed class ArchiveEngine : IAsyncDisposable
                     // Install the watcher only after this source has a durable baseline.
                     // The full scan then covers files arriving during watcher setup.
                     EnsureWatcher(source);
+                    if(!await ReplayReviewsAsync(source,ct)) { unavailable++; continue; }
+                    var owner=Owner(source);
                     long forceVersion;
-                    lock(_queueLock) forceVersion=_forcedRescans.GetValueOrDefault(source.Id);
+                    lock(_queueLock) forceVersion=_forcedRescans.GetValueOrDefault(owner);
                     bool complete=true;
                     foreach(var file in PathPolicy.EnumerateFiles(source.Path,ex=>{complete=false; accessFailures++; _log.Write("扫描目录失败",ex); Report("部分目录无法访问，请查看日志或重新选择来源。");},ct))
                     {
@@ -175,7 +190,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
                         if(++count % 100 == 0) { ReportProgress(new(count,null,true)); Report($"正在扫描：发现 {count} 个文件，等待归档 {PendingCount} 个…"); }
                     }
                     if(complete && Directory.Exists(source.Path) && forceVersion>0)
-                        lock(_queueLock) if(_forcedRescans.GetValueOrDefault(source.Id)==forceVersion) _forcedRescans.Remove(source.Id);
+                        lock(_queueLock) if(_forcedRescans.GetValueOrDefault(owner)==forceVersion) _forcedRescans.Remove(owner);
                 }
             },ct);
             UpdateSourceWarning(unavailable,accessFailures,baselinePending,true);
@@ -186,9 +201,52 @@ public sealed class ArchiveEngine : IAsyncDisposable
         catch(Exception ex) { UpdateSourceWarning(unavailable,accessFailures,baselinePending,false); _log.Write("扫描失败",ex); Report("扫描未完成，请检查来源权限并重试。"); }
         finally { lock(_scanStateLock) if(ReferenceEquals(_activeScan,linked)) _activeScan=null; ReportProgress(new(count,null,false)); _scanGate.Release(); }
     }
-    private void RequireContentRescan(string sourceId)
+    private static ReviewOwner Owner(SourceFolder source) => new(source.Id,source.Path);
+    private ReviewOwner OwnerForPath(string path,string? sourceId=null)
     {
-        lock(_queueLock) _forcedRescans[sourceId]=++_eventVersion;
+        var source=_sources.FirstOrDefault(s=>(sourceId==null || s.Id==sourceId) && PathPolicy.IsWithin(path,s.Path))
+            ?? throw new InvalidOperationException("待复核路径不属于当前来源目录。");
+        return Owner(source);
+    }
+    private void RequireContentRescan(ReviewOwner owner)
+    {
+        lock(_queueLock) _forcedRescans[owner]=++_eventVersion;
+    }
+    private async Task<bool> ReplayReviewsAsync(SourceFolder source,CancellationToken ct)
+    {
+        KeyValuePair<string,(ContentReview Review,long Version)>[] requests;
+        lock(_queueLock) requests=_unverifiedEvents.Where(p=>PathPolicy.IsWithin(p.Key,source.Path)).ToArray();
+        foreach(var request in requests)
+        {
+            ct.ThrowIfCancellationRequested();
+            if(!Directory.Exists(source.Path)) return false;
+            bool directory=Directory.Exists(request.Key);
+            if(!directory && !File.Exists(request.Key))
+            {
+                if((request.Value.Review&ContentReview.ChangedSinceBaseline)!=0)
+                {
+                    // A hashless explicit path ignore still dominates a missing file.
+                    if(!await _store.HasUnchangedAsync(source.Id,request.Key,0,DateTimeOffset.MinValue,verifyContent:true,changedSinceBaseline:true))
+                    {
+                        await _store.RecordStateAsync(source.Id,request.Key,"Failed","退出前收到变更，但来源文件已不存在；无法恢复尚未复制的内容。");
+                        Changed?.Invoke(this,EventArgs.Empty);
+                    }
+                }
+                else
+                {
+                    // A vanished directory/content-only candidate is not evidence
+                    // of a new version of every skipped child. Recover at source scope.
+                    RequireContentRescan(Owner(source));
+                }
+                lock(_queueLock) if(_unverifiedEvents.TryGetValue(request.Key,out var current) && current.Version==request.Value.Version)
+                    _unverifiedEvents.Remove(request.Key);
+                continue;
+            }
+            // Inherit the already remembered flags/generation without inventing
+            // a new file event each time an ordinary scan replays this request.
+            await EnqueueAsync(request.Key,source.Id,ct,isDirectory:directory);
+        }
+        return Directory.Exists(source.Path);
     }
     private (ContentReview Review,long Version) RememberReview(string path,ContentReview review)
     {
@@ -218,25 +276,26 @@ public sealed class ArchiveEngine : IAsyncDisposable
         // changed. Arrival events may recheck content, but never import baselines.
         var review=directory ? (change==WatcherChangeTypes.Changed ? ContentReview.None : ContentReview.Content)
             : ContentReview.Content|ContentReview.ChangedSinceBaseline;
-        Enqueue(path,sourceId,directory,review);
+        Enqueue(path,sourceId,directory,review,observedEvent:true);
     }
-    private void Enqueue(string path,string sourceId,bool? isDirectory=null,ContentReview review=ContentReview.None)
+    private void Enqueue(string path,string sourceId,bool? isDirectory=null,ContentReview review=ContentReview.None,bool observedEvent=false)
     {
         if(PathPolicy.IsTemporaryOrThumbnail(path,isDirectory ?? Directory.Exists(path))) return;
         lock(_queueLock)
         {
+            if(observedEvent && !_acceptEvents) return;
             if(_pending.TryGetValue(path,out var existing)) { MergePending(existing,path,review); return; }
             var work=NewPending(path,review); _pending[path]=work;
             if(!_queue.Writer.TryWrite((path,sourceId)))
             {
-                if(work.Review!=ContentReview.None) _forcedRescans[sourceId]=++_eventVersion;
+                if(work.Review!=ContentReview.None) _forcedRescans[OwnerForPath(path,sourceId)]=++_eventVersion;
                 _pending.Remove(path); Report("任务较多；低频补扫会补齐未入队的文件。");
             }
         }
     }
-    private async Task EnqueueAsync(string path,string sourceId,CancellationToken ct,ContentReview review=ContentReview.None)
+    private async Task EnqueueAsync(string path,string sourceId,CancellationToken ct,ContentReview review=ContentReview.None,bool isDirectory=false)
     {
-        if(PathPolicy.IsTemporaryOrThumbnail(path,isDirectory:false)) return;
+        if(PathPolicy.IsTemporaryOrThumbnail(path,isDirectory)) return;
         PendingWork work;
         lock(_queueLock)
         {
@@ -248,7 +307,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
         {
             lock(_queueLock) if(_pending.TryGetValue(path,out var current) && ReferenceEquals(current,work))
             {
-                if(work.Review!=ContentReview.None) _forcedRescans[sourceId]=++_eventVersion;
+                if(work.Review!=ContentReview.None) _forcedRescans[OwnerForPath(path,sourceId)]=++_eventVersion;
                 _pending.Remove(path);
             }
             throw;
@@ -277,7 +336,9 @@ public sealed class ArchiveEngine : IAsyncDisposable
             watcher.Created += (_,e)=>EnqueueEvent(e.FullPath,source.Id,WatcherChangeTypes.Created);
             watcher.Changed += (_,e)=>EnqueueEvent(e.FullPath,source.Id,WatcherChangeTypes.Changed);
             watcher.Renamed += (_,e)=>EnqueueEvent(e.FullPath,source.Id,WatcherChangeTypes.Renamed);
-            watcher.Error += (_,e)=> { RequireContentRescan(source.Id); _log.Write("文件监听丢失事件；补扫将恢复",e.GetException()); try { watcher.EnableRaisingEvents=false; } catch(ObjectDisposedException) {} Report("监听中断；将自动重连并补扫。"); };
+            watcher.Error += (_,e)=> {
+                lock(_queueLock) { if(!_acceptEvents) return; RequireContentRescan(Owner(source)); }
+                _log.Write("文件监听丢失事件；补扫将恢复",e.GetException()); try { watcher.EnableRaisingEvents=false; } catch(ObjectDisposedException) {} Report("监听中断；将自动重连并补扫。"); };
             watcher.EnableRaisingEvents=true; _watchers[source.Path]=watcher;
         }
         catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException) { _log.Write("无法监听目录",ex); Report("来源目录暂不可监控，请检查权限或重新选择。"); }
@@ -310,15 +371,15 @@ public sealed class ArchiveEngine : IAsyncDisposable
                     work.Review=ContentReview.None; work.ScanAgain=false;
                 }
                 long startedVersion=coveredVersion;
-                void RequestCovered(bool sourceLocked)
+                void RequestCovered(ReviewOutcome outcome)
                 {
                     // Only verified bytes under the source read lock cover notifications
-                    // arriving during work. A metadata decision or durable Failed row
-                    // covers the original attempt, never a later independent change.
+                    // arriving during work. Failed work consumes this queue attempt but
+                    // retains its journal intent: older staged recovery may clear Failed.
                     lock(_queueLock)
                     {
-                        coveredVersion=Math.Max(coveredVersion,sourceLocked ? work.EventVersion : startedVersion);
-                        if(_unverifiedEvents.TryGetValue(item.Path,out var unresolved) && unresolved.Version<=coveredVersion)
+                        coveredVersion=Math.Max(coveredVersion,outcome==ReviewOutcome.ContentVerified ? work.EventVersion : startedVersion);
+                        if(outcome!=ReviewOutcome.RetryPending && _unverifiedEvents.TryGetValue(item.Path,out var unresolved) && unresolved.Version<=coveredVersion)
                             _unverifiedEvents.Remove(item.Path);
                     }
                 }
@@ -326,9 +387,9 @@ public sealed class ArchiveEngine : IAsyncDisposable
                 {
                     if(Directory.Exists(item.Path))
                     {
-                        foreach(var file in PathPolicy.EnumerateFiles(item.Path,ex=>{ RequireContentRescan(item.SourceId); _log.Write("导入移动目录失败",ex); },_stop.Token))
+                        foreach(var file in PathPolicy.EnumerateFiles(item.Path,ex=>{ RequireContentRescan(OwnerForPath(item.Path,item.SourceId)); _log.Write("导入移动目录失败",ex); },_stop.Token))
                             Enqueue(file,item.SourceId,isDirectory:false,review:review&ContentReview.Content);
-                        RequestCovered(false);
+                        RequestCovered(ReviewOutcome.Covered);
                     }
                     else await ArchiveFileCoreAsync(item.Path,item.SourceId,review,RequestCovered,_stop.Token);
                 }
@@ -344,7 +405,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
                         {
                             if(!_queue.Writer.TryWrite(item))
                             {
-                                if(work.Review!=ContentReview.None) _forcedRescans[item.SourceId]=++_eventVersion;
+                                if(work.Review!=ContentReview.None) _forcedRescans[OwnerForPath(item.Path,item.SourceId)]=++_eventVersion;
                                 _pending.Remove(item.Path);
                             }
                         }
@@ -357,7 +418,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
     }
     public Task<ArchiveRecord?> ArchiveFileAsync(string sourcePath,string sourceId,CancellationToken token = default)
         => ArchiveFileCoreAsync(sourcePath,sourceId,ContentReview.None,null,token);
-    private async Task<ArchiveRecord?> ArchiveFileCoreAsync(string sourcePath,string sourceId,ContentReview review,Action<bool>? requestCovered,CancellationToken token)
+    private async Task<ArchiveRecord?> ArchiveFileCoreAsync(string sourcePath,string sourceId,ContentReview review,Action<ReviewOutcome>? requestCovered,CancellationToken token)
     {
         using var linked=CancellationTokenSource.CreateLinkedTokenSource(token,_stop.Token); var ct=linked.Token;
         sourcePath=Path.GetFullPath(sourcePath);
@@ -381,20 +442,20 @@ public sealed class ArchiveEngine : IAsyncDisposable
             }
             _log.Write("文件归档失败",last);
             await _store.RecordStateAsync(sourceId,sourcePath,"Failed",File.Exists(sourcePath)?"文件正在写入、被占用或目标不可写；下次补扫将重试。":"源文件在归档完成前消失；无法恢复尚未复制的内容。");
-            // Failed/Retry rows keep the content-review requirement across restarts.
-            requestCovered?.Invoke(false);
+            // Keep the independent review intent even if recovery later clears this Failed row.
+            requestCovered?.Invoke(ReviewOutcome.RetryPending);
             Changed?.Invoke(this,EventArgs.Empty); Report("部分文件未完成归档；请检查空间、权限或等待下次补扫。");
             return null;
         }
         finally { _copyGate.Release(); }
     }
-    private async Task<ArchiveRecord?> CopyStableAsync(string path,SourceFolder source,DateTimeOffset discovered,ContentReview review,Action<bool>? requestCovered,CancellationToken ct)
+    private async Task<ArchiveRecord?> CopyStableAsync(string path,SourceFolder source,DateTimeOffset discovered,ContentReview review,Action<ReviewOutcome>? requestCovered,CancellationToken ct)
     {
         var before=new FileInfo(path); if(!before.Exists) throw new FileNotFoundException("来源文件不存在。",path);
         long size=before.Length; DateTimeOffset modified=before.LastWriteTimeUtc;
         if(await _store.HasUnchangedAsync(source.Id,path,size,modified,
             verifyContent:(review&ContentReview.Content)!=0,changedSinceBaseline:(review&ContentReview.ChangedSinceBaseline)!=0))
-        { requestCovered?.Invoke(false); return null; }
+        { requestCovered?.Invoke(ReviewOutcome.Covered); return null; }
         for(int i=0;i<_options.StableSamples;i++)
         {
             await Task.Delay(_options.StabilityInterval,ct); before.Refresh();
@@ -405,7 +466,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
         before.Refresh(); if(before.Length!=size || before.LastWriteTimeUtc!=modified || input.Length!=size) throw new IOException("打开时文件发生变化。");
         byte[] header=new byte[32]; int headerSize=await input.ReadAsync(header,ct); input.Position=0;
         var classification=FileClassifier.Classify(Path.GetExtension(path),header.AsSpan(0,headerSize));
-        if(!_categories.Contains(classification.Category)) { requestCovered?.Invoke(false); return null; }
+        if(!_categories.Contains(classification.Category)) { requestCovered?.Invoke(ReviewOutcome.Covered); return null; }
         string directory=Path.Combine(_root,PathPolicy.SafeName(source.Id),classification.Category.ToString(),modified.ToString("yyyy-MM"));
         PathPolicy.RejectLinks(directory); Directory.CreateDirectory(directory); PathPolicy.RejectLinks(directory);
         string temporary=Path.Combine(directory,".wfd-"+Guid.NewGuid().ToString("N")+".partial");
@@ -428,7 +489,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
             if(same!=null && (same.Status=="Ignored" || File.Exists(same.ArchivePath)))
             {
                 await _store.UpdateSignatureAsync(same.Id,size,modified); File.Delete(temporary);
-                requestCovered?.Invoke(true); return same;
+                requestCovered?.Invoke(ReviewOutcome.ContentVerified); return same;
             }
             string name=PathPolicy.SafeName(Path.GetFileName(path));
             if((Path.GetExtension(name).Equals(".dat",StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(Path.GetExtension(name))) && classification.ActualExtension!=null)
@@ -448,7 +509,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
             await CompleteVerifiedAsync(record with { Id=preparedId.Value },ct);
             Changed?.Invoke(this,EventArgs.Empty);
             Report($"已归档：{record.OriginalName} · 等待 {Math.Max(0,PendingCount-1)} 个");
-            requestCovered?.Invoke(true);
+            requestCovered?.Invoke(ReviewOutcome.ContentVerified);
             return record with { Id=preparedId.Value,Status="Archived" };
         }
         finally
@@ -527,14 +588,34 @@ public sealed class ArchiveEngine : IAsyncDisposable
     public ValueTask DisposeAsync() { lock(_disposeLock) return new ValueTask(_disposeTask ??= DisposeCoreAsync()); }
     private async Task DisposeCoreAsync()
     {
+        lock(_queueLock) _acceptEvents=false;
         _stop.Cancel();
-        if(_periodic!=null) try { await _periodic; } catch(OperationCanceledException) {}
-        _queue.Writer.TryComplete();
-        foreach(var task in new[]{_worker,_initialScan}.OfType<Task>()) try { await task; } catch(OperationCanceledException) {}
-        await _copyGate.WaitAsync(); _copyGate.Release();
-        await _scanGate.WaitAsync(); _scanGate.Release();
-        foreach(var watcher in _watchers.Values) watcher.Dispose(); _watchers.Clear();
-        _stop.Dispose(); _copyGate.Dispose(); _scanGate.Dispose();
+        try
+        {
+            if(_periodic!=null) try { await _periodic; } catch(OperationCanceledException) {}
+            _queue.Writer.TryComplete();
+            foreach(var task in new[]{_worker,_initialScan}.OfType<Task>()) try { await task; } catch(OperationCanceledException) {}
+            await _copyGate.WaitAsync(); _copyGate.Release();
+            await _scanGate.WaitAsync(); _scanGate.Release();
+            foreach(var watcher in _watchers.Values) watcher.Dispose(); _watchers.Clear();
+            lock(_queueLock)
+            {
+                if(_loadedReviewOwners is not null)
+                {
+                    var intents=_unverifiedEvents.Select(p=>new ReviewIntent(OwnerForPath(p.Key),ReviewScope.Path,p.Key,(ReviewFlags)p.Value.Review))
+                        .Concat(_forcedRescans.Keys.Select(owner=>new ReviewIntent(owner,ReviewScope.Source,"",ReviewFlags.Content))).ToArray();
+                    _shutdownReviewSnapshot=new ReviewSnapshot(_loadedReviewOwners.ToArray(),intents);
+                }
+            }
+            // Use a non-cancelled store transaction after quiescing. A failed save
+            // keeps the old journal and surfaces the error; it is never a success.
+            if(_shutdownReviewSnapshot is not null) await _store.ReplaceReviewSnapshotAsync(_shutdownReviewSnapshot);
+        }
+        finally
+        {
+            foreach(var watcher in _watchers.Values) watcher.Dispose(); _watchers.Clear();
+            _stop.Dispose(); _copyGate.Dispose(); _scanGate.Dispose();
+        }
     }
 }
 
