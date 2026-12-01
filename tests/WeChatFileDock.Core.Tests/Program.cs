@@ -20,6 +20,7 @@ var tests=new List<(string Name,Func<Task> Run)>
     ("archive path nesting and links are rejected",PathSafety),
     ("bounded candidate discovery handles old/new layouts and accounts",Discovery),
     ("linked discovery candidate does not hide valid sibling folders",DiscoveryFailureIsolation),
+    ("source identities merge historical aliases without reviving ignored files",SourceIdentityMigration),
     ("restored source clears obsolete failures without duplicate copies",RecoveredSourceClearsFailure),
     ("source retries preserve other recoverable staged versions",SourceRetryPreservesStagedVersion),
     ("filters pagination and statistics return correct records",QueryAndStatistics),
@@ -36,6 +37,10 @@ var tests=new List<(string Name,Func<Task> Run)>
     ("thumbnail and temporary files are excluded",ExcludedFiles),
     ("shared physical copy deletion ignores all references",SharedCopyDeletion),
     ("failed deletion preserves visible archived records",FailedDeletion),
+    ("deleting an unsigned failed task ignores its path until reimport",DeletedFailedTaskStaysIgnored),
+    ("failed shared-copy deletion restores every prior state",FailedDeletionPreservesPriorStates),
+    ("deleted staging stays ignored without deleting shared recovery data",DeletedStagingStaysIgnored),
+    ("interrupted deletion remains pending while its file is locked",DeletingRecoveryRetriesDeletion),
     ("pending journal recovers after archive location changes",OldRootRecovery),
     ("active startup scan is cancellable without stopping monitor",CancelStartupScan),
     ("cancelled opt-out baseline does not import unconfirmed old files",CancelBaseline),
@@ -202,6 +207,70 @@ static async Task DiscoveryFailureIsolation()
         Check(paths.Contains(validSibling) && paths.Contains(validAccount),"One rejected candidate hid valid sibling folders or accounts");
     }
     finally { Directory.Delete(linked); }
+}
+static async Task SourceIdentityMigration()
+{
+    await using var f=await Fixture.Create();
+    var candidates=Path.Combine(f.Root,"candidates");
+    var account=Path.Combine(candidates,"Account%_中文😀");
+    var source=Path.Combine(account,"FileStorage","File");
+    Directory.CreateDirectory(source);
+    var hash=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source.ToUpperInvariant()))).ToLowerInvariant();
+    var legacyAuto=new SourceFolder(PathPolicy.SafeName(Path.GetFileName(account))+"-"+hash[..8],source,"legacy automatic");
+    var legacyManual=new SourceFolder(hash[..12],source,"legacy manual");
+    var legacyBaseline=new SourceFolder("historical-baseline-id",source,"legacy baseline");
+    var discovered=(await new DiscoveryService().DiscoverAsync([candidates])).Single(s=>s.Path==source);
+    Check(discovered.Id==SourceIdentity.FromPath(source) && discovered.Id==legacyManual.Id,"Discovery and manual selection generated different path identities");
+    Check(SourceIdentity.FromPath(source.ToUpperInvariant()+Path.DirectorySeparatorChar)==discovered.Id,"Path identity changed with casing or trailing separator");
+    var kept=Path.Combine(source,"keep.txt"); var ignored=Path.Combine(source,"deleted.txt"); var skipped=Path.Combine(source,"opt-out.txt");
+    await File.WriteAllTextAsync(kept,"keep this archived copy");
+    await File.WriteAllTextAsync(ignored,"do not resurrect after re-adding the source");
+    await File.WriteAllTextAsync(skipped,"first-run opt-out remains in force");
+    ArchiveRecord keptRecord;
+    var options=new ArchiveOptions {StabilityInterval=TimeSpan.FromMilliseconds(5),StableSamples=1,RetryCount=1};
+    await using(var oldEngine=new ArchiveEngine(f.Store,f.Archive,[legacyAuto],options:options))
+    {
+        keptRecord=(await oldEngine.ArchiveFileAsync(kept,legacyAuto.Id))!;
+        var deleted=(await oldEngine.ArchiveFileAsync(ignored,legacyAuto.Id))!;
+        await f.Store.DeleteAsync(deleted.Id);
+    }
+    var info=new FileInfo(skipped);
+    await f.Store.RecordStateAsync(legacyBaseline.Id,skipped,"Skipped","legacy opt-out",info.Length,info.LastWriteTimeUtc);
+    await f.Store.CompleteBaselineAsync(legacyBaseline);
+    var earliest=await f.Store.RememberDiscoveryAsync(legacyAuto.Id,skipped);
+    await Task.Delay(5);
+    var later=await f.Store.RememberDiscoveryAsync(legacyManual.Id,skipped);
+    Check(later>=earliest,"Fixture discovery timestamps are invalid");
+
+    // '%'/'_' are literal path characters. Reused IDs in this sibling root must not move.
+    var sibling=Path.Combine(candidates,"AccountAX中文😀","FileStorage","File");
+    Directory.CreateDirectory(sibling);
+    var siblingSource=legacyBaseline with { Path=sibling };
+    var siblingFile=Path.Combine(sibling,"unrelated.txt");
+    await File.WriteAllTextAsync(siblingFile,"another source root");
+    var siblingInfo=new FileInfo(siblingFile);
+    await f.Store.RecordStateAsync(siblingSource.Id,siblingFile,"Skipped","unrelated baseline",siblingInfo.Length,siblingInfo.LastWriteTimeUtc);
+    await f.Store.CompleteBaselineAsync(siblingSource);
+    var siblingSeen=await f.Store.RememberDiscoveryAsync(siblingSource.Id,siblingFile);
+
+    var resolved=(await f.Store.ResolveSourcesAsync([legacyManual with { Path=source.ToUpperInvariant()+Path.DirectorySeparatorChar }])).Single();
+    Check(await f.Store.HasBaselineAsync(resolved),"Historical same-root opt-out baseline was lost");
+    Check(await f.Store.HasUnchangedAsync(resolved.Id,skipped,info.Length,info.LastWriteTimeUtc),"Skipped alias state was not migrated");
+    Check(await f.Store.RememberDiscoveryAsync(resolved.Id,skipped)==earliest,"Alias migration lost the earliest discovery timestamp");
+    Check(await f.Store.HasBaselineAsync(siblingSource) && await f.Store.HasUnchangedAsync(siblingSource.Id,siblingFile,siblingInfo.Length,siblingInfo.LastWriteTimeUtc),"Migration swallowed a different root reusing an old source ID");
+    Check(await f.Store.RememberDiscoveryAsync(siblingSource.Id,siblingFile)==siblingSeen,"Migration changed a sibling root's discovery time");
+
+    var next=(await f.Store.ResolveSourcesAsync([legacyAuto with { Id="new-requested-alias" }])).Single();
+    Check(next.Id==resolved.Id,"Removing and re-adding a mapped root changed its stable identity");
+    await using(var newEngine=new ArchiveEngine(f.Store,f.Archive,[next],options:options))
+    {
+        Check(await newEngine.ArchiveFileAsync(ignored,next.Id) is null,"Previously ignored file was resurrected by a new source alias");
+        Check(await newEngine.ArchiveFileAsync(skipped,next.Id) is null,"Re-adding a source imported an opted-out file");
+        Check(await newEngine.ArchiveFileAsync(kept,next.Id) is null,"Source migration duplicated an existing archive");
+    }
+    var rows=await f.Store.QueryAsync(); var stats=await f.Store.StatisticsAsync();
+    Check(rows.Count==1 && rows[0].Id==keptRecord.Id && rows[0].ArchivePath==keptRecord.ArchivePath && rows[0].SourceId==resolved.Id,"Migration moved files or discarded archive history");
+    Check(stats.Count==1 && stats.IgnoredCount==1 && await File.ReadAllTextAsync(keptRecord.ArchivePath)=="keep this archived copy","Migration changed archive contents or ignore intent");
 }
 static async Task RecoveredSourceClearsFailure()
 {
@@ -379,6 +448,83 @@ static async Task FailedDeletion()
         Check((await f.Store.QueryAsync()).Single().Status=="Archived","Failed delete hid archive record");
     }
     await f.Store.DeleteAsync(r.Id); Check(!File.Exists(r.ArchivePath),"Delete retry failed");
+}
+static async Task DeletedFailedTaskStaysIgnored()
+{
+    await using var f=await Fixture.Create(new ArchiveOptions {StabilityInterval=TimeSpan.FromMilliseconds(1),StableSamples=1,RetryCount=1});
+    string source=await f.Write("blocked.txt","file still exists"),blocker=Path.Combine(f.Archive,"account","Document");
+    Directory.CreateDirectory(Path.GetDirectoryName(blocker)!); await File.WriteAllTextAsync(blocker,"blocks archive directory");
+    await f.Engine.ArchiveFileAsync(source,"account");
+    var failed=(await f.Store.QueryAsync()).Single();
+    Check(failed.Status=="Failed" && failed.ArchivePath.Length==0 && failed.ContentHash.Length==0,"Fixture did not create a failed task without a copy");
+    await f.Store.DeleteAsync(failed.Id); File.Delete(blocker);
+    await f.Engine.ArchiveFileAsync(source,"account");
+    Check((await f.Store.QueryAsync()).Count==0 && (await f.Store.StatisticsAsync()).IgnoredCount==1,"Destination recovery reimported a deleted failed task");
+    await File.WriteAllTextAsync(source,"modified source must remain ignored");
+    File.SetLastWriteTimeUtc(source,DateTime.UtcNow.AddMinutes(1)); await f.Engine.ArchiveFileAsync(source,"account");
+    Check((await f.Store.QueryAsync()).Count==0,"A source edit bypassed the explicit path ignore");
+    await f.Store.ReimportIgnoredAsync(); var recovered=await f.Engine.ArchiveFileAsync(source,"account");
+    Check(recovered?.Status=="Archived" && await File.ReadAllTextAsync(recovered.ArchivePath)=="modified source must remain ignored","Explicit reimport did not release the path ignore");
+    Check((await f.Store.StatisticsAsync()).IgnoredCount==0,"Explicit reimport retained the old path ignore");
+}
+static async Task FailedDeletionPreservesPriorStates()
+{
+    await using var f=await Fixture.Create();
+    var a=await f.Write("a/same.txt","same content"); var first=(await f.Engine.ArchiveFileAsync(a,"account"))!;
+    await f.Store.DeleteAsync(first.Id);
+    var b=await f.Write("b/same.txt","same content"); File.SetLastWriteTimeUtc(b,first.SourceModifiedAt.UtcDateTime);
+    var second=(await f.Engine.ArchiveFileAsync(b,"account"))!;
+    Check(first.ArchivePath==second.ArchivePath,"Fixture did not reuse the physical archive path");
+    string temp=Path.Combine(f.Archive,".wfd-failed-delete.partial"); File.Copy(second.ArchivePath,temp);
+    long failedId=await f.Store.PrepareAsync(second with {Id=0,SourcePath=Path.Combine(f.Source,"failed.txt"),Status="Pending"},temp);
+    await f.Store.SetStatusAsync(failedId,"Failed","Prior recoverable failure");
+    using(var locked=new FileStream(second.ArchivePath,FileMode.Open,FileAccess.Read,FileShare.Read))
+    {
+        try { await f.Store.DeleteAsync(second.Id); throw new Exception("Locked deletion unexpectedly succeeded"); } catch(IOException) {}
+    }
+    var rows=await f.Store.QueryAsync(); var stats=await f.Store.StatisticsAsync();
+    Check(stats.Count==1 && stats.IgnoredCount==1 && stats.FailedCount==1,"Failed deletion changed archived, ignored or failed record counts");
+    Check(rows.All(r=>r.Id!=first.Id) && rows.Single(r=>r.Id==failedId).Status=="Failed","Failed deletion resurrected an ignored row or promoted a failed row");
+    Check(File.Exists(temp) && (await f.Store.PendingAsync()).Any(p=>p.Record.Id==failedId && p.TemporaryPath==temp),"Failed deletion discarded a recoverable staged file");
+}
+static async Task DeletedStagingStaysIgnored()
+{
+    foreach(var deletion in new[]{"current","legacy-ignored","interrupted"})
+    foreach(bool shared in new[]{false,true})
+    {
+        await using var f=await Fixture.Create();
+        string source=await f.Write("staged.txt","recoverable staged content");
+        string temp=Path.Combine(f.Archive,".wfd-deleted.partial"),target=Path.Combine(f.Archive,"blocked.txt");
+        File.Copy(source,temp); Directory.CreateDirectory(target);
+        var record=new ArchiveRecord(0,"staged.txt",source,target,"account",FileCategory.Document,".txt",new FileInfo(temp).Length,await ArchiveEngine.HashAsync(temp),DateTimeOffset.UtcNow,DateTimeOffset.UtcNow,File.GetLastWriteTimeUtc(source),"Pending",null);
+        long id=await f.Store.PrepareAsync(record,temp); await f.Engine.RecoverAsync();
+        Check((await f.Store.QueryAsync()).Single().Status=="Failed","Fixture did not create a visible failed staged record");
+        string otherTarget=Path.Combine(f.Archive,"other.txt");
+        long otherId=shared ? await f.Store.PrepareAsync(record with {SourcePath=Path.Combine(f.Source,"other.txt"),ArchivePath=otherTarget},temp) : 0;
+        if(deletion=="current") await f.Store.DeleteAsync(id);
+        else await f.Store.SetStatusAsync(id,deletion=="legacy-ignored"?"Ignored":"Deleting","Simulated durable state from an earlier process");
+        if(shared) Check(File.Exists(temp),"Deleting one row removed another pending record's staged content");
+        Directory.Delete(target); File.Delete(source); await f.Engine.RecoverAsync();
+        var stats=await f.Store.StatisticsAsync(); var rows=await f.Store.QueryAsync();
+        Check(!File.Exists(target) && rows.All(r=>r.Id!=id) && stats.IgnoredCount==1,"Recovery resurrected an explicitly deleted staged file: "+deletion);
+        Check(stats.Count==(shared?1:0),"Recovery lost or duplicated a shared staged reference");
+        if(shared) Check(rows.Single().Id==otherId && await File.ReadAllTextAsync(otherTarget)=="recoverable staged content","Another valid staged reference was damaged");
+        Check(!File.Exists(temp),"Unreferenced ignored staging was never cleaned");
+    }
+}
+static async Task DeletingRecoveryRetriesDeletion()
+{
+    await using var f=await Fixture.Create();
+    string source=await f.Write("delete-after-crash.txt","preserve source");
+    var record=(await f.Engine.ArchiveFileAsync(source,"account"))!;
+    await f.Store.SetStatusAsync(record.Id,"Deleting","Simulated interruption after durable delete intent");
+    using(var locked=new FileStream(record.ArchivePath,FileMode.Open,FileAccess.Read,FileShare.Read))
+    {
+        await f.Engine.RecoverAsync();
+        Check((await f.Store.PendingAsync()).Any(p=>p.Record.Id==record.Id && p.Record.Status=="Deleting"),"A locked deletion lost its durable delete intent");
+    }
+    await f.Engine.RecoverAsync();
+    Check(!File.Exists(record.ArchivePath) && File.Exists(source) && (await f.Store.StatisticsAsync()).IgnoredCount==1,"Recovery did not retry the interrupted deletion safely");
 }
 static async Task OldRootRecovery()
 {

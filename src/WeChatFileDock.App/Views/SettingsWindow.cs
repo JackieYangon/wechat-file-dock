@@ -1,6 +1,4 @@
 using System.Diagnostics;
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Win32;
@@ -114,8 +112,8 @@ public sealed class SettingsWindow : Window
     private async Task AddFolderAsync()
     {
         var p = await PickFolderAsync(); if (p is null) return;
-        var id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(p.ToUpperInvariant())))[..12].ToLowerInvariant();
-        AddSource(new SourceFolder(id, p, "手动选择 · 请仅选择附件目录", true));
+        p = PathPolicy.Normalize(p);
+        AddSource(new SourceFolder(SourceIdentity.FromPath(p), p, "手动选择 · 请仅选择附件目录", true));
     }
     private async Task<string?> PickFolderAsync()
     {
@@ -157,10 +155,15 @@ public sealed class SettingsWindow : Window
     {
         if (_scanCancellation is not null) return;
         _scanCancellation = new CancellationTokenSource(); _progress.Visibility = Visibility.Visible;
-        EventHandler<ScanProgress> progress = (_, p) => DispatcherQueue.TryEnqueue(() => _message.Text = $"扫描发现 {p.Discovered} 个文件 · {_services.Engine?.PendingCount ?? 0} 个等待处理");
-        if (_services.Engine is not null) _services.Engine.ScanProgressChanged += progress;
-        try { await _services.ScanAsync(_scanCancellation.Token); _message.Text = "扫描完成，队列将在后台继续归档。"; await UpdateStatisticsAsync(); }
-        finally { if (_services.Engine is not null) _services.Engine.ScanProgressChanged -= progress; _scanCancellation.Dispose(); _scanCancellation = null; _progress.Visibility = Visibility.Collapsed; }
+        var engine = _services.Engine;
+        EventHandler<ScanProgress> progress = (_, p) => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_scanCancellation is not null && ReferenceEquals(_services.Engine, engine) && p.IsScanning && engine?.CurrentScanProgress.IsScanning == true)
+                _message.Text = $"扫描发现 {p.Discovered} 个文件 · {engine?.PendingCount ?? 0} 个等待处理";
+        });
+        if (engine is not null) engine.ScanProgressChanged += progress;
+        try { await _services.ScanAsync(_scanCancellation.Token); _message.Text = _services.Status; await UpdateStatisticsAsync(); }
+        finally { if (engine is not null) engine.ScanProgressChanged -= progress; _scanCancellation.Dispose(); _scanCancellation = null; _progress.Visibility = Visibility.Collapsed; }
     }
     private async Task UpdateStatisticsAsync()
     {

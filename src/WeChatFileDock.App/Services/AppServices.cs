@@ -34,8 +34,12 @@ public sealed class AppServices : IAsyncDisposable
         {
             if (_disposed) return;
             await Store.InitializeAsync();
+            var sources = await Store.ResolveSourcesAsync(Settings.Sources);
+            var sourcesChanged = !Settings.Sources.SequenceEqual(sources);
+            Settings.Sources = sources.ToList();
             IsInitialized = true;
             if (Settings.SetupComplete) await RestartEngineAsync(Settings);
+            if (sourcesChanged) SettingsChanged?.Invoke(this, EventArgs.Empty);
         }
         finally { _lifecycle.Release(); }
     }
@@ -48,6 +52,7 @@ public sealed class AppServices : IAsyncDisposable
             var enabled = settings.Sources.Where(s => s.Enabled).ToList();
             if (enabled.Count == 0) throw new InvalidOperationException("请至少选择一个来源目录。");
             await using (var validation = new ArchiveEngine(Store, settings.ArchiveRoot, enabled, settings.Categories)) { }
+            settings.Sources = (await Store.ResolveSourcesAsync(settings.Sources, Settings.Sources)).ToList();
             var previousSettings = Settings;
             var previousEngine = Engine;
             var previousStatus = _status;

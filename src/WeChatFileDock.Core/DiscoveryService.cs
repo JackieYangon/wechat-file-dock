@@ -1,5 +1,3 @@
-﻿using System.Security.Cryptography;
-using System.Text;
 
 namespace WeChatFileDock.Core;
 
@@ -33,8 +31,7 @@ public sealed class DiscoveryService
                             var candidate = PathPolicy.Normalize(Path.Combine(account, relative.Replace('/', Path.DirectorySeparatorChar)));
                             if (!Directory.Exists(candidate)) continue;
                             PathPolicy.RejectLinks(candidate);
-                            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(candidate.ToUpperInvariant())))[..8].ToLowerInvariant();
-                            found[candidate] = new SourceFolder(PathPolicy.SafeName(Path.GetFileName(account)) + "-" + hash, candidate,
+                            found[candidate] = new SourceFolder(SourceIdentity.FromPath(candidate), candidate,
                                 "候选结构：" + relative + "；目录存在，不代表当前登录账号；请确认监控范围。", false);
                         }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* Skip only this candidate. */ }

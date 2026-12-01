@@ -365,9 +365,10 @@ public sealed class ArchiveEngine : IAsyncDisposable
         await using var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,1024*1024,FileOptions.Asynchronous|FileOptions.SequentialScan);
         return Convert.ToHexString(await SHA256.HashDataAsync(stream,ct)).ToLowerInvariant();
     }
-    public Task RecoverAsync(CancellationToken ct=default) => Task.Run(()=>RecoverCoreAsync(ct),ct);
+    public Task RecoverAsync(CancellationToken ct=default) => Task.Run(()=>_store.RecoverExclusivelyAsync(()=>RecoverCoreAsync(ct),ct),ct);
     private async Task RecoverCoreAsync(CancellationToken ct)
     {
+        await _store.DiscardIgnoredTemporaryFilesAsync();
         var roots=await _store.ArchiveRootsAsync();
         foreach(var (record,temp) in await _store.PendingAsync())
         {
@@ -377,7 +378,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
                 // Registered prior roots remain recoverable after a settings change.
                 if(!roots.Any(root=>PathPolicy.IsWithin(record.ArchivePath,root))) continue;
                 PathPolicy.RejectLinks(record.ArchivePath);
-                if(record.Status=="Deleting") { await _store.DeleteAsync(record.Id); continue; }
+                if(record.Status=="Deleting") { await _store.RetryDeletionDuringRecoveryAsync(record.Id); continue; }
                 bool valid=File.Exists(record.ArchivePath) && new FileInfo(record.ArchivePath).Length==record.Size && await HashAsync(record.ArchivePath,ct)==record.ContentHash;
                 if(!valid && !File.Exists(record.ArchivePath) && temp!=null && roots.Any(root=>PathPolicy.IsWithin(temp,root)) && File.Exists(temp))
                 {
@@ -388,7 +389,11 @@ public sealed class ArchiveEngine : IAsyncDisposable
                 if(valid) await CompleteVerifiedAsync(record,ct);
                 else await _store.SetStatusAsync(record.Id,"Failed","上次归档中断；没有通过校验的完整副本，将在来源可用时重试。");
             }
-            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { _log.Write("恢复归档失败",ex); await _store.SetStatusAsync(record.Id,"Failed","上次归档未恢复，请检查目标空间和权限。"); }
+            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException)
+            {
+                _log.Write("恢复归档失败",ex);
+                if(record.Status!="Deleting") await _store.SetStatusAsync(record.Id,"Failed","上次归档未恢复，请检查目标空间和权限。");
+            }
         }
         // Orphan staging files can only be produced by this app and are not valid archives.
         var protectedTemps = (await _store.PendingAsync()).Where(p=>p.TemporaryPath!=null).Select(p=>p.TemporaryPath!).ToHashSet(StringComparer.OrdinalIgnoreCase);

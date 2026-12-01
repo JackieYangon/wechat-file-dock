@@ -6,6 +6,7 @@ public sealed class ArchiveStore
 {
     private readonly string _connectionString;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly SemaphoreSlim _recoveryGate = new(1, 1);
     public string DatabasePath { get; }
     public ArchiveStore(string databasePath)
     {
@@ -43,9 +44,99 @@ public sealed class ArchiveStore
             CREATE TABLE IF NOT EXISTS archive_roots(path TEXT PRIMARY KEY COLLATE NOCASE);
             CREATE TABLE IF NOT EXISTS baseline_sources(id TEXT NOT NULL,path TEXT NOT NULL COLLATE NOCASE,PRIMARY KEY(id,path));
             CREATE TABLE IF NOT EXISTS first_seen(source_id TEXT NOT NULL,path TEXT NOT NULL COLLATE NOCASE,ticks INTEGER NOT NULL,PRIMARY KEY(source_id,path));
+            CREATE TABLE IF NOT EXISTS source_roots(path TEXT PRIMARY KEY COLLATE NOCASE,source_id TEXT NOT NULL);
             """);
         await cmd.ExecuteNonQueryAsync(); return true;
     });
+    /// <summary>
+    /// Keeps a folder's identity across discovery, manual selection and removal/re-addition.
+    /// Old aliases are migrated as metadata only; archived files and ignore/baseline states remain intact.
+    /// </summary>
+    public Task<IReadOnlyList<SourceFolder>> ResolveSourcesAsync(IEnumerable<SourceFolder> sources, IEnumerable<SourceFolder>? previousSources = null)
+    {
+        var requested = sources.ToArray();
+        var previous = previousSources?.ToArray() ?? [];
+        return Run<IReadOnlyList<SourceFolder>>(async c =>
+        {
+            // Windows path identity is ordinal and case-insensitive, including non-ASCII
+            // names. SQLite's built-in NOCASE alone only handles ASCII letters.
+            c.CreateCollation("WFD_PATH", (left, right) => StringComparer.OrdinalIgnoreCase.Compare(left, right));
+            using var transaction = c.BeginTransaction();
+            var resolved = new List<SourceFolder>(requested.Length);
+            foreach (var source in requested)
+            {
+                var path = PathPolicy.Normalize(source.Path);
+                var key = path.ToUpperInvariant();
+                string? stableId;
+                using (var lookup = Command(c, "SELECT source_id FROM source_roots WHERE path=$path", ("$path", key)))
+                {
+                    lookup.Transaction = transaction;
+                    stableId = await lookup.ExecuteScalarAsync() as string;
+                }
+                var newMapping = stableId is null;
+                stableId ??= string.IsNullOrWhiteSpace(source.Id) ? SourceIdentity.FromPath(path) : source.Id;
+                var aliases = new HashSet<string>(SourceIdentity.LegacyIds(path), StringComparer.Ordinal) { source.Id, stableId };
+                foreach (var prior in previous)
+                    if (PathPolicy.Normalize(prior.Path).Equals(path, StringComparison.OrdinalIgnoreCase)) aliases.Add(prior.Id);
+                // Old opt-out baselines explicitly store their source root, so they also
+                // identify historical aliases that are no longer present in settings.json.
+                using (var baselines = Command(c, "SELECT id FROM baseline_sources WHERE path=$path COLLATE WFD_PATH", ("$path", path)))
+                {
+                    baselines.Transaction = transaction;
+                    using var reader = await baselines.ExecuteReaderAsync();
+                    while (await reader.ReadAsync()) aliases.Add(reader.GetString(0));
+                }
+                var prefix = Path.EndsInDirectorySeparator(path) ? path : path + Path.DirectorySeparatorChar;
+                if (newMapping)
+                {
+                    // A legacy discovery ID includes the account folder's original casing.
+                    // Capture the actual stored spelling before moving aliases with exact-ID SQL.
+                    foreach (var alias in aliases.ToArray())
+                    {
+                        using var spellings = Command(c, """
+                            SELECT DISTINCT source_id FROM records
+                              WHERE source_id=$alias COLLATE WFD_PATH AND (source_path=$path COLLATE WFD_PATH OR substr(source_path,1,length($prefix))=$prefix COLLATE WFD_PATH)
+                            UNION SELECT source_id FROM first_seen
+                              WHERE source_id=$alias COLLATE WFD_PATH AND (path=$path COLLATE WFD_PATH OR substr(path,1,length($prefix))=$prefix COLLATE WFD_PATH);
+                            """, ("$alias", alias), ("$path", path), ("$prefix", prefix));
+                        spellings.Transaction = transaction;
+                        using var reader = await spellings.ExecuteReaderAsync();
+                        while (await reader.ReadAsync()) aliases.Add(reader.GetString(0));
+                    }
+                }
+                foreach (var alias in aliases)
+                {
+                    if (alias.Equals(stableId, StringComparison.Ordinal)) continue;
+                    // Prefix comparison uses substr rather than LIKE: '%' and '_' in a
+                    // folder name are literal, and the separator excludes sibling roots.
+                    // Scope every migration to this root even if an old ID was reused elsewhere.
+                    using var migrate = Command(c, """
+                        UPDATE records SET source_id=$stable
+                          WHERE source_id=$alias AND (source_path=$path COLLATE WFD_PATH OR substr(source_path,1,length($prefix))=$prefix COLLATE WFD_PATH);
+                        INSERT INTO first_seen(source_id,path,ticks)
+                          SELECT $stable,path,ticks FROM first_seen
+                          WHERE source_id=$alias AND (path=$path COLLATE WFD_PATH OR substr(path,1,length($prefix))=$prefix COLLATE WFD_PATH)
+                          ON CONFLICT(source_id,path) DO UPDATE SET ticks=min(first_seen.ticks,excluded.ticks);
+                        DELETE FROM first_seen
+                          WHERE source_id=$alias AND (path=$path COLLATE WFD_PATH OR substr(path,1,length($prefix))=$prefix COLLATE WFD_PATH);
+                        INSERT OR IGNORE INTO baseline_sources(id,path)
+                          SELECT $stable,path FROM baseline_sources WHERE id=$alias AND path=$path COLLATE WFD_PATH;
+                        DELETE FROM baseline_sources WHERE id=$alias AND path=$path COLLATE WFD_PATH;
+                        """, ("$stable", stableId), ("$alias", alias), ("$path", path), ("$prefix", prefix));
+                    migrate.Transaction = transaction;
+                    await migrate.ExecuteNonQueryAsync();
+                }
+                using (var remember = Command(c, "INSERT OR IGNORE INTO source_roots(path,source_id) VALUES($path,$id)", ("$path", key), ("$id", stableId)))
+                {
+                    remember.Transaction = transaction;
+                    await remember.ExecuteNonQueryAsync();
+                }
+                resolved.Add(source with { Id = stableId, Path = path });
+            }
+            await transaction.CommitAsync();
+            return resolved;
+        });
+    }
     public Task RegisterArchiveRootAsync(string root) => Run(async c =>
     {
         using var cmd = Command(c, "INSERT OR IGNORE INTO archive_roots(path) VALUES($p)", ("$p", PathPolicy.Normalize(root)));
@@ -73,7 +164,9 @@ public sealed class ArchiveStore
     });
     internal Task<bool> HasUnchangedAsync(string sourceId, string path, long size, DateTimeOffset modified) => Run(async c =>
     {
-        using var cmd = Command(c, "SELECT archive_path,status FROM records WHERE source_id=$sid AND source_path=$p AND size=$s AND modified_ticks=$m AND status IN ('Archived','Ignored','Skipped') ORDER BY id DESC LIMIT 1", ("$sid",sourceId),("$p",path),("$s",size),("$m",modified.UtcTicks));
+        // A deleted task that never produced a copy has no reliable content signature.
+        // Its explicit ignore applies to the source path until the user requests reimport.
+        using var cmd = Command(c, "SELECT archive_path,status FROM records WHERE source_id=$sid AND source_path=$p AND ((status='Ignored' AND archive_path='' AND hash='') OR (size=$s AND modified_ticks=$m AND status IN ('Archived','Ignored','Skipped'))) ORDER BY id DESC LIMIT 1", ("$sid",sourceId),("$p",path),("$s",size),("$m",modified.UtcTicks));
         bool unchanged;
         using (var r = await cmd.ExecuteReaderAsync())
         {
@@ -137,7 +230,7 @@ public sealed class ArchiveStore
     });
     internal Task<List<(ArchiveRecord Record, string? TemporaryPath)>> PendingAsync() => Run(async c =>
     {
-        using var cmd = Command(c,"SELECT * FROM records WHERE status IN ('Pending','Deleting') OR temp_path IS NOT NULL");
+        using var cmd = Command(c,"SELECT * FROM records WHERE status IN ('Pending','Deleting') OR (temp_path IS NOT NULL AND status<>'Ignored')");
         using var r = await cmd.ExecuteReaderAsync(); var rows = new List<(ArchiveRecord,string?)>();
         while (await r.ReadAsync()) rows.Add((Read(r), r.IsDBNull(14) ? null : r.GetString(14)));
         return rows;
@@ -170,10 +263,28 @@ public sealed class ArchiveStore
             while(await r.ReadAsync()) { if(r.GetString(0)=="Ignored") ignored+=r.GetInt64(1); else failed+=r.GetInt64(1); }
         return new ArchiveStatistics(count,bytes,failed,ignored);
     });
-    public Task DeleteAsync(long id) => Run(async c =>
+    public async Task DeleteAsync(long id)
+    {
+        await _recoveryGate.WaitAsync();
+        try { await DeleteCoreAsync(id); }
+        finally { _recoveryGate.Release(); }
+    }
+    internal async Task RecoverExclusivelyAsync(Func<Task> recovery,CancellationToken ct)
+    {
+        await _recoveryGate.WaitAsync(ct);
+        try { await recovery(); }
+        finally { _recoveryGate.Release(); }
+    }
+    // Recovery already owns the deletion/recovery gate when retrying a durable delete intent.
+    internal Task RetryDeletionDuringRecoveryAsync(long id) => DeleteCoreAsync(id);
+    private Task DeleteCoreAsync(long id) => Run(async c =>
     {
         string archivePath;
         using(var get=Command(c,"SELECT archive_path FROM records WHERE id=$id",("$id",id))) archivePath = (string?)await get.ExecuteScalarAsync() ?? throw new FileNotFoundException("找不到此归档记录。");
+        var affected=new List<(long Id,string Status,string? TemporaryPath)>();
+        using(var get=Command(c,string.IsNullOrEmpty(archivePath) ? "SELECT id,status,temp_path FROM records WHERE id=$id" : "SELECT id,status,temp_path FROM records WHERE archive_path=$p",("$id",id),("$p",archivePath)))
+        using(var r=await get.ExecuteReaderAsync())
+            while(await r.ReadAsync()) affected.Add((r.GetInt64(0),r.GetString(1),r.IsDBNull(2)?null:r.GetString(2)));
         if (!string.IsNullOrEmpty(archivePath))
         {
             bool allowed=false;
@@ -184,14 +295,53 @@ public sealed class ArchiveStore
             try { if(File.Exists(archivePath)) File.Delete(archivePath); }
             catch
             {
-                using var revert=Command(c,"UPDATE records SET status='Archived' WHERE archive_path=$p AND status='Deleting'",("$p",archivePath));
-                await revert.ExecuteNonQueryAsync(); throw;
+                using var transaction=c.BeginTransaction();
+                foreach(var previous in affected)
+                {
+                    using var revert=Command(c,"UPDATE records SET status=$status WHERE id=$id AND status='Deleting'",("$status",previous.Status),("$id",previous.Id));
+                    revert.Transaction=transaction; await revert.ExecuteNonQueryAsync();
+                }
+                await transaction.CommitAsync(); throw;
             }
-            using(var mark=Command(c,"UPDATE records SET status='Ignored',note='用户删除了归档副本。' WHERE archive_path=$p",("$p",archivePath))) await mark.ExecuteNonQueryAsync();
+            using(var mark=Command(c,"UPDATE records SET status='Ignored',temp_path=NULL,note='用户删除了归档副本。' WHERE archive_path=$p",("$p",archivePath))) await mark.ExecuteNonQueryAsync();
         }
-        else { using var mark=Command(c,"UPDATE records SET status='Ignored' WHERE id=$id",("$id",id)); await mark.ExecuteNonQueryAsync(); }
+        else { using var mark=Command(c,"UPDATE records SET status='Ignored',temp_path=NULL WHERE id=$id",("$id",id)); await mark.ExecuteNonQueryAsync(); }
+        await CleanupDetachedTemporaryFilesAsync(c,affected.Where(p=>p.TemporaryPath!=null).Select(p=>p.TemporaryPath!));
         return true;
     });
+    internal Task DiscardIgnoredTemporaryFilesAsync() => Run(async c =>
+    {
+        // Older versions could leave a recoverable temporary path on an ignored row.
+        var paths=new List<string>();
+        using(var get=Command(c,"SELECT temp_path FROM records WHERE status='Ignored' AND temp_path IS NOT NULL"))
+        using(var r=await get.ExecuteReaderAsync()) while(await r.ReadAsync()) paths.Add(r.GetString(0));
+        using(var clear=Command(c,"UPDATE records SET temp_path=NULL WHERE status='Ignored' AND temp_path IS NOT NULL")) await clear.ExecuteNonQueryAsync();
+        await CleanupDetachedTemporaryFilesAsync(c,paths);
+        return true;
+    });
+    private static async Task CleanupDetachedTemporaryFilesAsync(SqliteConnection c,IEnumerable<string> paths)
+    {
+        var roots=new List<string>();
+        using(var get=Command(c,"SELECT path FROM archive_roots"))
+        using(var r=await get.ExecuteReaderAsync()) while(await r.ReadAsync()) roots.Add(r.GetString(0));
+        foreach(var path in paths.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            using(var refs=Command(c,"SELECT count(*) FROM records WHERE temp_path=$p COLLATE NOCASE OR archive_path=$p COLLATE NOCASE",("$p",path)))
+                if((long)(await refs.ExecuteScalarAsync())!>0) continue;
+            try
+            {
+                var name=Path.GetFileName(path);
+                if(!name.StartsWith(".wfd-",StringComparison.OrdinalIgnoreCase) || !name.EndsWith(".partial",StringComparison.OrdinalIgnoreCase) || !roots.Any(root=>PathPolicy.IsWithin(path,root))) continue;
+                PathPolicy.RejectLinks(path);
+                if(File.Exists(path)) File.Delete(path);
+            }
+            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                // The ignored state is already durable. A locked orphan can be removed
+                // by normal recovery cleanup after its handle is released.
+            }
+        }
+    }
     public Task ReimportIgnoredAsync() => Run(async c =>
     {
         using var cmd=Command(c,"UPDATE records SET status='Retry' WHERE status IN ('Ignored','Skipped','Missing','Failed')"); await cmd.ExecuteNonQueryAsync(); return true;
