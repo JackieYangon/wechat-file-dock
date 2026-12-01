@@ -14,7 +14,7 @@
 | 完整 WinUI 应用构建 | Release x64 已通过：0 警告、0 错误；命令 `dotnet build src/WeChatFileDock.App/WeChatFileDock.App.csproj -c Release -p:Platform=x64` |
 | 自包含发布与 ZIP | 已实际执行自包含 publish、ZIP 生成、EXE/.NET/WinUI/SQLite 依赖核对及 SHA256 一致性检查；交付文件以 `artifacts` 中最新 ZIP 和对应 `.sha256` 为准 |
 | 原生运行依赖 | 已实际扫描发布输出的 281 个 DLL/EXE、1374 项普通及延迟导入；无外部 MSVCP/VCRUNTIME/CONCRT/VCOMP 导入。每次打包均重新执行该检查 |
-| Windows 云端 CI | 已配置，尚未在 GitHub Actions 执行验证 |
+| Windows 云端 CI | 已通过：提交 `b078b5b` 的 Windows x64 测试、WinUI 构建、自包含打包和产物上传全部成功；[运行记录](https://github.com/JackieYangon/wechat-file-dock/actions/runs/46621101717) |
 | WinUI GUI 启动烟测 | 未通过交互桌面验证。早期 Session 0 尝试发生 native failfast，最终入口改为非交互环境提前 SKIP（退出码 2）；详见下方说明 |
 | 真实桌面 Acrylic、主题与透明度 | 未验证；当前工具进程在非交互式 Windows Session 0 |
 | Native 托盘与文件包 | 最终 Native.Tests 实际 11 项断言通过：托盘回调/重试/释放 6 项，真实文件数据包 5 项；真实托盘图标明确跳过 |
