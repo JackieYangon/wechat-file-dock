@@ -12,7 +12,7 @@
 | Native 服务编译 | 5 个服务文件使用选定依赖独立编译通过：0 警告、0 错误 |
 | 归档自动测试 | 最终实际执行 28/28 通过，无编译警告；`dotnet run --project tests/WeChatFileDock.Core.Tests -c Release --no-restore` |
 | 完整 WinUI 应用构建 | Release x64 已通过：0 警告、0 错误；命令 `dotnet build src/WeChatFileDock.App/WeChatFileDock.App.csproj -c Release -p:Platform=x64` |
-| 自包含发布与 ZIP | 已实际执行自包含 publish、ZIP 生成、EXE/.NET/WinUI/SQLite 依赖核对及 SHA256 一致性检查；交付文件以 `artifacts` 中最新 ZIP 和对应 `.sha256` 为准 |
+| 自包含发布与 ZIP | 已实际执行自包含 publish、ZIP 生成、EXE/.NET/WinUI/SQLite 依赖核对及 SHA256 一致性检查；本地构建使用 `.sha256`，v0.1.0 Release 使用 `SHA256SUMS.txt` 清单 |
 | 原生运行依赖 | 已实际扫描发布输出的 281 个 DLL/EXE、1374 项普通及延迟导入；无外部 MSVCP/VCRUNTIME/CONCRT/VCOMP 导入。每次打包均重新执行该检查 |
 | Windows 云端 CI | 已通过：提交 `b078b5b` 的 Windows x64 测试、WinUI 构建、自包含打包和产物上传全部成功；[运行记录](https://github.com/JackieYangon/wechat-file-dock/actions/runs/46621101717) |
 | WinUI GUI 启动烟测 | 未通过交互桌面验证。早期 Session 0 尝试发生 native failfast，最终入口改为非交互环境提前 SKIP（退出码 2）；详见下方说明 |
@@ -22,7 +22,7 @@
 | 托盘真实桌面行为 | 未验证；Session 0 无 Explorer shell，实际图标显示与点击待交互桌面验收 |
 | 资源管理器跨进程拖放 / 粘贴 | 未验证 |
 | 真实微信目录自动发现和接收文件 | 未验证；没有已验证的微信版本号 |
-| 干净 Windows 解压运行 | 未验证；开发机的 SDK/运行时不能替代此项 |
+| 干净 Windows 解压运行 | 未验证；开发机的 SDK/运行时不能替代此项，v0.1.0 因此标为预发布 |
 
 环境探测中 `Environment.UserInteractive=False`，`GetShellWindow` 与 `Shell_TrayWnd` 均为 0，真实 Explorer 位于另一交互会话。不能将当前环境的隐藏启动或 API 调用当作桌面目视验收。
 
@@ -137,7 +137,7 @@ Get-Content -LiteralPath (Join-Path $smokeData 'smoke-result.json')
 在干净 Windows 11 x64 虚拟机或 Windows Sandbox 中进行：
 
 1. 确认没有 .NET SDK、Visual Studio 和预先手动安装的 Windows App SDK。
-2. 仅复制 ZIP 与 `.sha256`，校验哈希并完整解压。
+2. 仅复制 ZIP 与其校验清单（Release 的 `SHA256SUMS.txt` 或本地构建的 `.sha256`），核对哈希并完整解压。
 3. 离线运行 EXE，确认启动、首次引导和托盘；若报缺少原生 DLL，记录并修正部署后重测。
 4. 使用测试来源验证复制归档、SQLite 持久化、重启、默认应用打开和资源管理器拖放。
 5. 完全退出，重新启动，确认设置、位置与已有文件仍可用。

@@ -7,7 +7,7 @@
 <p align="center"><b>收到的文件，留在手边。</b><br />电脑收到一份，文件坞留下一份。找到文件，拖进聊天框。</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/状态-开发版-555555?style=flat-square" alt="开发版，待实机验收" />
+  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/版本-v0.1.0_预发布-555555?style=flat-square" alt="v0.1.0 预发布，待实机验收" /></a>
   <img src="https://img.shields.io/badge/目标-Windows_11_x64-555555?style=flat-square" alt="目标 Windows 11 x64" />
   <img src="https://img.shields.io/badge/.NET-10_LTS-555555?style=flat-square" alt=".NET 10 LTS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License" /></a>
@@ -20,7 +20,7 @@
   <a href="https://github.com/JackieYangon/wechat-file-dock/issues">反馈与建议</a>
 </p>
 
-> 顶部是原创交互概念图，非运行截图。当前已完成构建和核心测试，提供源码与本地打包方式；尚未对外发布，也未完成真实 Windows 桌面启动、微信拖放与干净机器验收。实际验证记录见 [TESTING](docs/TESTING.md)。
+> 顶部是原创交互概念图，非运行截图。当前提供 **v0.1.0 预发布版**：构建和核心测试已通过，真实 Windows 桌面启动、微信拖放与干净机器验收仍未完成。实际验证记录见 [TESTING](docs/TESTING.md)。
 
 ## 文件留在电脑上，也留在手边
 
@@ -77,7 +77,11 @@
 
 ## 获取和运行
 
-当前为开发版，暂无本 README 声称已发布的下载包。可在 Windows 上从源码构建：
+下载 [v0.1.0 免安装 ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.0/WeChatFileDock-v0.1.0-win-x64.zip)，或到 [Release 页面](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.0) 查看说明与 [SHA256 校验清单](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.0/SHA256SUMS.txt)。这是预发布版，适合先用独立测试目录试用。
+
+**解压整个 ZIP 后运行其中的 `WeChatFileDock.exe`**，不需要安装程序，也不要把 EXE 单独移出目录。退出应用后，可以移动或删除解压目录；默认应用数据与已归档文件保存在独立位置，不会随解压目录一起删除。
+
+开发者可在 Windows 上从源码构建：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/build.ps1

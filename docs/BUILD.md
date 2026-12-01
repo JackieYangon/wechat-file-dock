@@ -1,6 +1,6 @@
 # 构建、运行与打包
 
-主要目标是 Windows 11 x64。当前包为未发布的开发构建；自动构建成功不代表已通过干净机器或微信实机验收。
+主要目标是 Windows 11 x64。v0.1.0 以免安装 ZIP 预发布；自动构建成功与 Release 发布不代表已通过干净机器或微信实机验收。
 
 ## 固定工具链
 
@@ -55,6 +55,15 @@ powershell -ExecutionPolicy Bypass -File scripts/smoke.ps1 `
 ```
 
 也可直接向 EXE 传入 `--smoke-test --data-dir <新的独立目录>`。不要使用真实应用数据或微信文件目录。烟测创建模拟附件和副本、初始化视图并核对 StorageItems，结果和日志留在指定目录；不发送微信消息。退出码 `0=PASS`、`1=FAIL`、`2=SKIP`。脚本遇到其他原生异常退出也按失败处理。PASS 仍不代表视觉效果、跨进程拖放或干净机器验收通过。
+
+## 下载预发布版
+
+[v0.1.0 Release](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.0) 提供：
+
+- `WeChatFileDock-v0.1.0-win-x64.zip`：完整自包含程序目录，解压后运行其中的 `WeChatFileDock.exe`。
+- `SHA256SUMS.txt`：发布资产的 SHA256 清单。用 `Get-FileHash -Algorithm SHA256 <ZIP路径>` 核对结果。
+
+该版本不提供安装器。ZIP 中的 EXE 是应用入口，必须与同目录依赖一起保留。默认配置和归档在 `%LOCALAPPDATA%\WeChatFileDock`；退出后删除解压目录不会删除这些数据。
 
 ## x64 免安装 ZIP
 
