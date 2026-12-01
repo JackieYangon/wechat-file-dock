@@ -43,9 +43,11 @@ public sealed class ThumbnailService
                 await image.SetSourceAsync(thumb);
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException or ArgumentException)
+        catch (Exception ex)
         {
-            // The row keeps its neutral category glyph if the shell has no thumbnail/icon.
+            // Shell thumbnail handlers are external providers and can report other HRESULT mappings.
+            // A failed preview must leave the row usable with its neutral category glyph.
+            System.Diagnostics.Trace.TraceWarning("Thumbnail unavailable: {0}", ex.Message);
         }
         finally
         {
@@ -72,3 +74,4 @@ public sealed class ThumbnailService
         _recent.Clear();
     }
 }
+
