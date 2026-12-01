@@ -25,6 +25,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
     public bool IsRunning => _started && !_stop.IsCancellationRequested;
     private volatile bool _paused;
     private bool _started;
+    private bool _importExisting = true;
     public bool IsPaused => _paused;
     public int PendingCount { get { lock(_queueLock) return _pending.Count; } }
     public event EventHandler<string>? StatusChanged;
@@ -41,6 +42,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
     public async Task StartAsync(bool importExisting = true)
     {
         if(_started) return;
+        _importExisting=importExisting;
         await _store.InitializeAsync();
         Directory.CreateDirectory(_root); PathPolicy.Validate(_root,_sources);
         await _store.RegisterArchiveRootAsync(_root);
@@ -60,16 +62,9 @@ public sealed class ArchiveEngine : IAsyncDisposable
                 {
                     foreach(var source in _sources)
                     {
-                        if(await _store.HasBaselineAsync(source) || !Directory.Exists(source.Path)) continue;
-                        foreach(var file in PathPolicy.EnumerateFiles(source.Path, ex=>_log.Write("建立现有文件基线失败",ex),baseline.Token))
-                        {
-                            baseline.Token.ThrowIfCancellationRequested();
-                            var info=new FileInfo(file);
-                            if(info.Exists && !await _store.HasUnchangedAsync(source.Id,file,info.Length,info.LastWriteTimeUtc))
-                                await _store.RecordStateAsync(source.Id,file,"Skipped","首次配置选择不导入已有文件。",info.Length,info.LastWriteTimeUtc);
+                        await EnsureBaselineAsync(source, () => {
                             if(++count % 100 == 0) { ReportProgress(new(count,null,true)); Report($"正在记录已有文件：{count} 个…"); }
-                        }
-                        await _store.CompleteBaselineAsync(source);
+                        },baseline.Token);
                     }
                 },baseline.Token);
             }
@@ -84,9 +79,9 @@ public sealed class ArchiveEngine : IAsyncDisposable
                 _scanGate.Release();
             }
         }
+        await EnsureReadyWatchersAsync(_stop.Token);
         _started=true;
         _worker=Task.Run(WorkerAsync);
-        EnsureWatchers();
         _initialScan=ScanAsync(_stop.Token);
         _periodic=Task.Run(PeriodicAsync);
         Report(_sources.Count==0 ? "尚未选择来源目录；已归档文件仍可浏览。" : "正在监控；文件写入稳定后自动归档。");
@@ -96,6 +91,34 @@ public sealed class ArchiveEngine : IAsyncDisposable
     private void Report(string message) => StatusChanged?.Invoke(this,message);
     private void ReportProgress(ScanProgress progress) { Volatile.Write(ref _currentProgress,progress); ScanProgressChanged?.Invoke(this,progress); }
     public void CancelScan() { lock(_scanStateLock) _activeScan?.Cancel(); }
+    private async Task<bool> EnsureBaselineAsync(SourceFolder source,Action discovered,CancellationToken ct)
+    {
+        if(_importExisting || await _store.HasBaselineAsync(source)) return true;
+        if(!Directory.Exists(source.Path)) return false;
+        Report("正在记录首次可用来源的已有文件；这些文件不会自动导入…");
+        bool complete=true;
+        foreach(var file in PathPolicy.EnumerateFiles(source.Path, ex=>{ complete=false; _log.Write("建立现有文件基线失败",ex); },ct))
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                var info=new FileInfo(file);
+                if(!info.Exists) { complete=false; continue; }
+                if(!await _store.HasUnchangedAsync(source.Id,file,info.Length,info.LastWriteTimeUtc))
+                    await _store.RecordStateAsync(source.Id,file,"Skipped","首次配置选择不导入已有文件。",info.Length,info.LastWriteTimeUtc);
+                discovered();
+            }
+            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { complete=false; _log.Write("建立现有文件基线失败",ex); }
+        }
+        ct.ThrowIfCancellationRequested();
+        if(!complete || !Directory.Exists(source.Path))
+        {
+            Report("来源的已有文件尚未记录完整；该来源暂不导入，恢复可访问后将重试。");
+            return false;
+        }
+        await _store.CompleteBaselineAsync(source);
+        return true;
+    }
     public async Task ScanAsync(CancellationToken token = default)
     {
         using var linked=CancellationTokenSource.CreateLinkedTokenSource(token,_stop.Token);
@@ -108,10 +131,20 @@ public sealed class ArchiveEngine : IAsyncDisposable
             ReportProgress(new(0,null,true)); Report("正在扫描来源目录…");
             await Task.Run(async () =>
             {
+                // Ready sources keep receiving events even if scanning another source is cancelled.
+                await EnsureReadyWatchersAsync(ct);
                 foreach(var source in _sources)
                 {
                     ct.ThrowIfCancellationRequested();
-                    if(!Directory.Exists(source.Path)) { Report("来源目录暂不可用，请检查磁盘或重新检测；已有归档仍可使用。"); continue; }
+                    if(!Directory.Exists(source.Path)) { EnsureWatcher(source); Report("来源目录暂不可用，请检查磁盘或重新检测；已有归档仍可使用。"); continue; }
+                    int baselineCount=0;
+                    if(!await EnsureBaselineAsync(source, () => {
+                        if(++baselineCount % 100 == 0) { ReportProgress(new(baselineCount,null,true)); Report($"正在记录已有文件：{baselineCount} 个…"); }
+                    },ct)) continue;
+                    ct.ThrowIfCancellationRequested();
+                    // Install the watcher only after this source has a durable baseline.
+                    // The full scan then covers files arriving during watcher setup.
+                    EnsureWatcher(source);
                     foreach(var file in PathPolicy.EnumerateFiles(source.Path,ex=>{_log.Write("扫描目录失败",ex); Report("部分目录无法访问，请查看日志或重新选择来源。");},ct))
                     {
                         await EnqueueAsync(file,source.Id,ct);
@@ -146,35 +179,40 @@ public sealed class ArchiveEngine : IAsyncDisposable
         try { await _queue.Writer.WriteAsync((path,sourceId),ct); }
         catch { lock(_queueLock) _pending.Remove(path); throw; }
     }
-    private void EnsureWatchers()
+    private async Task EnsureReadyWatchersAsync(CancellationToken ct)
     {
         foreach(var source in _sources)
         {
-            if(_watchers.TryGetValue(source.Path,out var existing))
-            {
-                if(Directory.Exists(source.Path) && existing.EnableRaisingEvents) continue;
-                existing.Dispose(); _watchers.Remove(source.Path);
-            }
-            if(!Directory.Exists(source.Path)) continue;
-            try
-            {
-                PathPolicy.RejectLinks(source.Path);
-                var watcher=new FileSystemWatcher(source.Path) { IncludeSubdirectories=true, NotifyFilter=NotifyFilters.FileName|NotifyFilters.DirectoryName|NotifyFilters.Size|NotifyFilters.LastWrite, InternalBufferSize=32*1024 };
-                watcher.Created += (_,e)=>Enqueue(e.FullPath,source.Id);
-                watcher.Changed += (_,e)=>Enqueue(e.FullPath,source.Id);
-                watcher.Renamed += (_,e)=>Enqueue(e.FullPath,source.Id);
-                watcher.Error += (_,e)=> { _log.Write("文件监听丢失事件；补扫将恢复",e.GetException()); try { watcher.EnableRaisingEvents=false; } catch(ObjectDisposedException) {} Report("监听中断；将自动重连并补扫。"); };
-                watcher.EnableRaisingEvents=true; _watchers[source.Path]=watcher;
-            }
-            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException) { _log.Write("无法监听目录",ex); Report("来源目录暂不可监控，请检查权限或重新选择。"); }
+            ct.ThrowIfCancellationRequested();
+            if(_importExisting || await _store.HasBaselineAsync(source)) EnsureWatcher(source);
         }
+    }
+    private void EnsureWatcher(SourceFolder source)
+    {
+        if(_watchers.TryGetValue(source.Path,out var existing))
+        {
+            if(Directory.Exists(source.Path) && existing.EnableRaisingEvents) return;
+            existing.Dispose(); _watchers.Remove(source.Path);
+        }
+        if(!Directory.Exists(source.Path)) return;
+        try
+        {
+            PathPolicy.RejectLinks(source.Path);
+            var watcher=new FileSystemWatcher(source.Path) { IncludeSubdirectories=true, NotifyFilter=NotifyFilters.FileName|NotifyFilters.DirectoryName|NotifyFilters.Size|NotifyFilters.LastWrite, InternalBufferSize=32*1024 };
+            watcher.Created += (_,e)=>Enqueue(e.FullPath,source.Id);
+            watcher.Changed += (_,e)=>Enqueue(e.FullPath,source.Id);
+            watcher.Renamed += (_,e)=>Enqueue(e.FullPath,source.Id);
+            watcher.Error += (_,e)=> { _log.Write("文件监听丢失事件；补扫将恢复",e.GetException()); try { watcher.EnableRaisingEvents=false; } catch(ObjectDisposedException) {} Report("监听中断；将自动重连并补扫。"); };
+            watcher.EnableRaisingEvents=true; _watchers[source.Path]=watcher;
+        }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException) { _log.Write("无法监听目录",ex); Report("来源目录暂不可监控，请检查权限或重新选择。"); }
     }
     private async Task PeriodicAsync()
     {
         try
         {
             using var timer=new PeriodicTimer(_options.RescanInterval);
-            while(await timer.WaitForNextTickAsync(_stop.Token)) { EnsureWatchers(); await ScanAsync(_stop.Token); }
+            while(await timer.WaitForNextTickAsync(_stop.Token)) await ScanAsync(_stop.Token);
         }
         catch(OperationCanceledException) {}
         catch(Exception ex) { _log.Write("定时补扫失败",ex); Report("补扫服务出现错误，请重新启动应用并查看日志。"); }
@@ -368,11 +406,11 @@ public sealed class ArchiveEngine : IAsyncDisposable
     {
         _stop.Cancel();
         if(_periodic!=null) try { await _periodic; } catch(OperationCanceledException) {}
-        foreach(var watcher in _watchers.Values) watcher.Dispose(); _watchers.Clear();
         _queue.Writer.TryComplete();
         foreach(var task in new[]{_worker,_initialScan}.OfType<Task>()) try { await task; } catch(OperationCanceledException) {}
         await _copyGate.WaitAsync(); _copyGate.Release();
         await _scanGate.WaitAsync(); _scanGate.Release();
+        foreach(var watcher in _watchers.Values) watcher.Dispose(); _watchers.Clear();
         _stop.Dispose(); _copyGate.Dispose(); _scanGate.Dispose();
     }
 }

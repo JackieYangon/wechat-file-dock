@@ -24,6 +24,9 @@ var tests=new List<(string Name,Func<Task> Run)>
     ("source retries preserve other recoverable staged versions",SourceRetryPreservesStagedVersion),
     ("filters pagination and statistics return correct records",QueryAndStatistics),
     ("first-run opt-out does not skip offline new files on restart",BaselineRestart),
+    ("first offline source establishes opt-out baseline before monitoring",FirstOfflineBaseline),
+    ("returning source with baseline imports files received while offline",EstablishedBaselineOfflineReturn),
+    ("cancelling a scan keeps later sources monitored",CancelledScanKeepsOtherWatchers),
     ("crash during copy cleans uncommitted staging",()=>CrashRecovery("copy")),
     ("crash after durable journal recovers without source",()=>CrashRecovery("prepared")),
     ("crash after rename commits index without duplicate",()=>CrashRecovery("renamed")),
@@ -253,6 +256,47 @@ static async Task BaselineRestart()
     f.NewEngine(); await f.Engine.StartAsync(false);
     await WaitUntil(async()=> (await f.Store.StatisticsAsync()).Count==1,"offline file after opt-out baseline");
     Check((await f.Store.QueryAsync())[0].OriginalName=="while-offline.txt","Old file baseline not preserved");
+}
+static async Task FirstOfflineBaseline()
+{
+    await using var f=await Fixture.Create(new ArchiveOptions {StabilityInterval=TimeSpan.FromMilliseconds(5),StableSamples=1,RetryCount=1,RescanInterval=TimeSpan.FromMinutes(10)});
+    await f.Write("old.txt","existing before setup");
+    string offline=Path.Combine(f.Root,"offline-source"); Directory.Move(f.Source,offline);
+    await f.Engine.StartAsync(false);
+    await WaitUntil(()=>Task.FromResult(!f.Engine.CurrentScanProgress.IsScanning),"initial offline scan");
+    Check(!await f.Store.HasBaselineAsync(f.Sources[0]),"Offline source was falsely marked baselined");
+    Directory.Move(offline,f.Source); await f.Engine.ScanAsync();
+    Check(await f.Store.HasBaselineAsync(f.Sources[0]),"Returning source was queued without first recording its opt-out baseline");
+    await f.Write("new.txt","arrived after baseline");
+    await WaitUntil(async()=> (await f.Store.QueryAsync()).Any(r=>r.OriginalName=="new.txt" && r.Status=="Archived"),"watcher after delayed baseline");
+    var rows=await f.Store.QueryAsync();
+    Check(rows.Count==1 && rows[0].OriginalName=="new.txt","Previously offline old files ignored the import-existing opt-out");
+}
+static async Task EstablishedBaselineOfflineReturn()
+{
+    await using var f=await Fixture.Create(new ArchiveOptions {StabilityInterval=TimeSpan.FromMilliseconds(5),StableSamples=1,RetryCount=1,RescanInterval=TimeSpan.FromMinutes(10)});
+    await f.Write("old.txt","old"); await f.Engine.StartAsync(false);
+    await WaitUntil(()=>Task.FromResult(!f.Engine.CurrentScanProgress.IsScanning && f.Engine.PendingCount==0),"initial baseline scan");
+    string offline=Path.Combine(f.Root,"offline-source"); Directory.Move(f.Source,offline);
+    await f.Engine.ScanAsync();
+    await File.WriteAllTextAsync(Path.Combine(offline,"while-offline.txt"),"received offline");
+    Directory.Move(offline,f.Source); await f.Engine.ScanAsync();
+    await WaitUntil(async()=> (await f.Store.StatisticsAsync()).Count==1,"existing baseline source return");
+    Check((await f.Store.QueryAsync()).Single().OriginalName=="while-offline.txt","Restoring an established source rebuilt its baseline and swallowed a new file");
+}
+static async Task CancelledScanKeepsOtherWatchers()
+{
+    await using var f=await Fixture.Create();
+    for(int i=0;i<150;i++) await f.Write($"old-{i}.txt","old");
+    string later=Path.Combine(f.Root,"later-source"); Directory.CreateDirectory(later);
+    await using var engine=new ArchiveEngine(f.Store,f.Archive,f.Sources.Concat(new[]{new SourceFolder("later",later,"isolated test fixture")}).ToArray(),
+        options:new ArchiveOptions {StabilityInterval=TimeSpan.FromMilliseconds(1),StableSamples=1,RetryCount=1,RescanInterval=TimeSpan.FromMinutes(10)});
+    bool cancelled=false;
+    engine.ScanProgressChanged+=(_,p)=>{ if(p.IsScanning && p.Discovered>=100 && !cancelled) { cancelled=true; engine.CancelScan(); } };
+    await engine.StartAsync();
+    await WaitUntil(()=>Task.FromResult(cancelled && !engine.CurrentScanProgress.IsScanning),"multi-source startup scan cancellation");
+    await File.WriteAllTextAsync(Path.Combine(later,"new-after-cancel.txt"),"still monitored");
+    await WaitUntil(async()=> (await f.Store.QueryAsync(new ArchiveQuery(SourceId:"later"))).Any(r=>r.Status=="Archived"),"later source watcher after cancellation");
 }
 static async Task CrashChild(string phase,string root)
 {
