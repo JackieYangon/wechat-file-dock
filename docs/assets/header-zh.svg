@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="570" viewBox="0 0 1200 570" fill="none">
+<title>微信文件坞 · 收到的文件，留在手边。</title>
+<desc>原创交互概念示意，非运行截图。左侧介绍独立归档，右侧为中性玻璃悬浮窗与文件拖出动作。示意中的文件名和内容均为虚构。</desc>
+<defs>
+ <linearGradient id="paper" x1="0" y1="0" x2="1200" y2="570" gradientUnits="userSpaceOnUse"><stop stop-color="#F7F7F7"/><stop offset="1" stop-color="#E5E5E5"/></linearGradient>
+ <linearGradient id="glass" x1="690" y1="70" x2="1045" y2="420" gradientUnits="userSpaceOnUse"><stop stop-color="#FFFFFF" stop-opacity=".92"/><stop offset="1" stop-color="#F2F2F2" stop-opacity=".72"/></linearGradient>
+ <filter id="shadow" x="-30%" y="-20%" width="160%" height="160%"><feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#000000" flood-opacity=".09"/></filter>
+</defs>
+<rect width="1200" height="570" rx="24" fill="url(#paper)"/>
+<path d="M774 0L1200 294V0Z" fill="#DADADA" fill-opacity=".5"/>
+<path d="M602 0L1200 413V470L516 0Z" fill="#FFFFFF" fill-opacity=".4"/>
+<g font-family="'Segoe UI','Microsoft YaHei',sans-serif">
+ <text x="56" y="66" fill="#666666" font-size="13" font-weight="600" letter-spacing="2.5">WECHAT FILE DOCK</text>
+ <text x="52" y="164" fill="#202020" font-size="65" font-weight="700" letter-spacing="1">微信文件坞</text>
+ <text x="56" y="224" fill="#303030" font-size="29" font-weight="600">收到的文件，留在手边。</text>
+ <text x="56" y="279" fill="#666666" font-size="19">自动留一份，按类型找回来。</text>
+ <text x="56" y="311" fill="#666666" font-size="19">找到文件，拖进聊天框。</text>
+ <rect x="56" y="355" width="132" height="32" rx="8" stroke="#BEBEBE"/><text x="122" y="376" fill="#555555" font-size="13" text-anchor="middle">Windows 11 x64</text>
+ <rect x="200" y="355" width="110" height="32" rx="8" stroke="#BEBEBE"/><text x="255" y="376" fill="#555555" font-size="13" text-anchor="middle">本地复制归档</text>
+ <g filter="url(#shadow)"><rect x="700" y="55" width="358" height="390" rx="18" fill="url(#glass)" stroke="#FFFFFF"/></g>
+ <text x="724" y="88" fill="#292929" font-size="17" font-weight="600">文件坞</text><text x="1006" y="88" fill="#727272" font-size="19">−</text>
+ <rect x="720" y="107" width="318" height="35" rx="7" fill="#FFFFFF" fill-opacity=".65" stroke="#D9D9D9"/><circle cx="738" cy="122" r="5" stroke="#909090"/><path d="M742 126L746 130" stroke="#909090"/><text x="756" y="130" fill="#888888" font-size="13">搜索文件名</text>
+ <rect x="720" y="157" width="53" height="27" rx="6" fill="#353535"/><text x="746" y="175" fill="#FFFFFF" font-size="12" text-anchor="middle">全部</text>
+ <text x="798" y="175" fill="#6F6F6F" font-size="12">文件</text><text x="860" y="175" fill="#6F6F6F" font-size="12">图片</text><text x="922" y="175" fill="#6F6F6F" font-size="12">视频</text>
+ <rect x="716" y="200" width="326" height="67" rx="8" fill="#FFFFFF" fill-opacity=".75"/>
+ <path d="M734 217H752L759 224V250H734Z" stroke="#797979" fill="#F6F6F6"/><path d="M751 217V225H759M739 234H753M739 240H750" stroke="#9A9A9A"/>
+ <text x="774" y="227" fill="#2C2C2C" font-size="14" font-weight="600">项目资料.pdf</text><text x="774" y="248" fill="#818181" font-size="11">2.4 MB · 刚刚归档</text>
+ <rect x="733" y="282" width="28" height="28" rx="4" fill="#E4E4E4"/><path d="M736 306L743 295L749 301L754 290L759 306Z" fill="#A5A5A5"/>
+ <text x="774" y="288" fill="#414141" font-size="14">会议白板.png</text><text x="774" y="309" fill="#818181" font-size="11">810 KB · 今天</text>
+ <rect x="733" y="336" width="28" height="28" rx="4" stroke="#A2A2A2"/><path d="M743 342L753 350L743 358Z" fill="#999999"/>
+ <text x="774" y="343" fill="#414141" font-size="14">演示片段.mp4</text><text x="774" y="364" fill="#818181" font-size="11">18.6 MB · 今天</text>
+ <path d="M720 386H1038" stroke="#DADADA"/><circle cx="729" cy="413" r="3" fill="#777777"/><text x="741" y="417" fill="#777777" font-size="11">正在监控</text><text x="1001" y="417" fill="#5E5E5E" font-size="11">管理</text>
+ <path d="M1020 229C1091 224 1111 273 1084 303" stroke="#8A8A8A" stroke-width="1.5" stroke-dasharray="4 5"/><path d="M1081 292L1083 306L1097 303" stroke="#8A8A8A" stroke-width="1.5"/>
+ <g filter="url(#shadow)"><rect x="968" y="316" width="180" height="59" rx="10" fill="#FCFCFC" stroke="#D0D0D0"/></g><text x="988" y="342" fill="#4A4A4A" font-size="13">项目资料.pdf</text><text x="988" y="361" fill="#868686" font-size="10">拖出真实文件 · 复制</text>
+ <path d="M1030 366L1030 394L1037 386L1044 397L1050 393L1043 382L1054 379Z" fill="#333333" stroke="#FFFFFF" stroke-width="2"/>
+ <text x="700" y="474" fill="#848484" font-size="12">交互概念示意 · 非运行截图</text>
+ <path d="M56 502H1144" stroke="#CBCBCB"/>
+ <text x="56" y="540" fill="#646464" font-size="14">发现附件</text><text x="166" y="540" fill="#A0A0A0" font-size="16">→</text><text x="204" y="540" fill="#646464" font-size="14">独立归档</text><text x="314" y="540" fill="#A0A0A0" font-size="16">→</text><text x="352" y="540" fill="#646464" font-size="14">随手查找</text><text x="462" y="540" fill="#A0A0A0" font-size="16">→</text><text x="500" y="540" fill="#646464" font-size="14">拖出使用</text>
+ <text x="1144" y="540" fill="#888888" font-size="12" text-anchor="end">本地运行 / 不自动上传或发送</text>
+</g></svg>
