@@ -13,6 +13,7 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
+        Console.OutputEncoding = new UTF8Encoding(false);
         if (!OperatingSystem.IsWindows())
         {
             Console.WriteLine("SKIP Services tests require Windows file replacement/read-only semantics.");
@@ -40,7 +41,8 @@ internal static class Program
                 var start = new ProcessStartInfo(Environment.ProcessPath!)
                 {
                     UseShellExecute = false, CreateNoWindow = true,
-                    RedirectStandardOutput = true, RedirectStandardError = true
+                    RedirectStandardOutput = true, RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
                 };
                 if (Path.GetFileNameWithoutExtension(Environment.ProcessPath!).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
                     start.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
