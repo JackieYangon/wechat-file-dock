@@ -71,7 +71,7 @@ public sealed class AppServices : IAsyncDisposable
             {
                 if (previousEngine is not null) await previousEngine.DisposeAsync();
                 Engine = null;
-                await RestartEngineAsync(settings);
+                await RestartEngineAsync(settings, wasPaused);
 
                 // Window placement can be saved while startup awaits a baseline scan.
                 // Merge only its live geometry, then persist and publish without an

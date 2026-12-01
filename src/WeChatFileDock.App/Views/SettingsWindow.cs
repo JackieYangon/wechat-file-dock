@@ -146,7 +146,9 @@ public sealed class SettingsWindow : Window
                 _message.Text = "归档设置已保存，但无法更改登录启动项。请检查组织策略或权限后重试。";
                 return;
             }
-            _message.Text = _services.Engine?.IsRunning == true ? "设置已保存，后台归档已启动。可以关闭此窗口。" : "设置已保存，基线扫描已取消。请再次开始归档以启动监控。";
+            _message.Text = _services.Engine?.IsRunning == true
+                ? _services.Engine.IsPaused ? "设置已保存，归档保持暂停。可以关闭此窗口。" : "设置已保存，后台归档已启动。可以关闭此窗口。"
+                : "设置已保存，基线扫描已取消。请再次开始归档以启动监控。";
             await UpdateStatisticsAsync();
         }
         finally { _busy = false; _progress.Visibility = Visibility.Collapsed; }
