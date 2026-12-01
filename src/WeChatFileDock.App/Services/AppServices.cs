@@ -58,10 +58,14 @@ public sealed class AppServices : IAsyncDisposable
             var previousStatus = _status;
             var wasRunning = previousEngine?.IsRunning == true;
             var wasPaused = previousEngine?.IsPaused == true;
+            var placementAtSnapshot = PlacementOf(previousSettings);
             var snapshot = SettingsStore.CaptureSnapshot();
 
             // A read-only file, full disk or failed atomic replacement must leave the
             // currently running monitor untouched. Only switch engines after this succeeds.
+            // SettingsWindow has no geometry inputs. Its candidate may already be
+            // stale after the lifecycle/source-resolution awaits; the live dock wins.
+            CopyPlacement(previousSettings, settings);
             SettingsStore.Save(settings);
             try
             {
@@ -70,8 +74,9 @@ public sealed class AppServices : IAsyncDisposable
                 await RestartEngineAsync(settings);
 
                 // Window placement can be saved while startup awaits a baseline scan.
-                // Finish persistence and publish the settings together, without an await
-                // in between, so such a save cannot leave the old configuration on disk.
+                // Merge only its live geometry, then persist and publish without an
+                // await in between. Other fields still come from the new configuration.
+                CopyPlacement(previousSettings, settings);
                 SettingsStore.Save(settings);
                 Settings = settings;
             }
@@ -86,7 +91,15 @@ public sealed class AppServices : IAsyncDisposable
                     catch (Exception cleanupError) { rollbackErrors.Add(cleanupError); }
                 }
                 Settings = previousSettings;
-                try { SettingsStore.RestoreSnapshot(snapshot); }
+                try
+                {
+                    // A placement save made during the transaction is independent
+                    // of the failed configuration. Preserve it on the old settings.
+                    // With no geometry change, retain the original byte-for-byte (or
+                    // absent-file) rollback semantics instead of reserializing.
+                    if (PlacementOf(previousSettings) != placementAtSnapshot) SettingsStore.Save(previousSettings);
+                    else SettingsStore.RestoreSnapshot(snapshot);
+                }
                 catch (Exception restoreError) { rollbackErrors.Add(restoreError); }
 
                 if (previousEngine is not null)
@@ -131,6 +144,10 @@ public sealed class AppServices : IAsyncDisposable
         }
         finally { _lifecycle.Release(); }
     }
+    private static (int? X, int? Y, int Width, int Height) PlacementOf(DockSettings settings)
+        => (settings.X, settings.Y, settings.Width, settings.Height);
+    private static void CopyPlacement(DockSettings source, DockSettings target)
+        => (target.X, target.Y, target.Width, target.Height) = PlacementOf(source);
     private ArchiveEngine CreateEngine(DockSettings settings)
     {
         var engine = new ArchiveEngine(Store, settings.ArchiveRoot, settings.Sources.Where(s => s.Enabled).ToArray(), settings.Categories);
