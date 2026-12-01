@@ -47,10 +47,14 @@ public sealed class ArchiveStore
               modified_ticks INTEGER NOT NULL, status TEXT NOT NULL, note TEXT, temp_path TEXT);
             CREATE INDEX IF NOT EXISTS records_source ON records(source_id,source_path,size,modified_ticks);
             CREATE INDEX IF NOT EXISTS records_hash ON records(source_id,source_path,hash);
+            CREATE INDEX IF NOT EXISTS records_source_windows_path ON records(source_id,source_path COLLATE WFD_PATH,size,modified_ticks);
+            CREATE INDEX IF NOT EXISTS records_hash_windows_path ON records(source_id,source_path COLLATE WFD_PATH,hash);
             CREATE INDEX IF NOT EXISTS records_browse ON records(status,archived_ticks DESC);
             CREATE TABLE IF NOT EXISTS archive_roots(path TEXT PRIMARY KEY COLLATE NOCASE);
             CREATE TABLE IF NOT EXISTS baseline_sources(id TEXT NOT NULL,path TEXT NOT NULL COLLATE NOCASE,PRIMARY KEY(id,path));
             CREATE TABLE IF NOT EXISTS first_seen(source_id TEXT NOT NULL,path TEXT NOT NULL COLLATE NOCASE,ticks INTEGER NOT NULL,PRIMARY KEY(source_id,path));
+            CREATE INDEX IF NOT EXISTS baseline_windows_path ON baseline_sources(id,path COLLATE WFD_PATH);
+            CREATE INDEX IF NOT EXISTS first_seen_windows_path ON first_seen(source_id,path COLLATE WFD_PATH,ticks);
             CREATE TABLE IF NOT EXISTS source_roots(path TEXT PRIMARY KEY COLLATE NOCASE,source_id TEXT NOT NULL);
             """);
         await cmd.ExecuteNonQueryAsync(); return true;
@@ -153,24 +157,30 @@ public sealed class ArchiveStore
     });
     internal Task<DateTimeOffset> RememberDiscoveryAsync(string sourceId,string path) => Run(async c =>
     {
-        using var cmd=Command(c,"INSERT OR IGNORE INTO first_seen(source_id,path,ticks) VALUES($id,$p,$t); SELECT ticks FROM first_seen WHERE source_id=$id AND path=$p;",("$id",sourceId),("$p",path),("$t",DateTimeOffset.UtcNow.UtcTicks));
+        // Older NOCASE keys may contain several Unicode spellings of the same path.
+        // Retain their earliest timestamp without creating further aliases or rewriting history.
+        using var cmd=Command(c,"""
+            INSERT OR IGNORE INTO first_seen(source_id,path,ticks)
+              SELECT $id,$p,$t WHERE NOT EXISTS(SELECT 1 FROM first_seen WHERE source_id=$id AND path=$p COLLATE WFD_PATH);
+            SELECT min(ticks) FROM first_seen WHERE source_id=$id AND path=$p COLLATE WFD_PATH;
+            """,("$id",sourceId),("$p",path),("$t",DateTimeOffset.UtcNow.UtcTicks));
         return new DateTimeOffset((long)(await cmd.ExecuteScalarAsync())!,TimeSpan.Zero);
     });
     internal Task<bool> HasBaselineAsync(SourceFolder source) => Run(async c =>
     {
-        using var cmd = Command(c,"SELECT count(*) FROM baseline_sources WHERE id=$id AND path=$p",("$id",source.Id),("$p",PathPolicy.Normalize(source.Path)));
+        using var cmd = Command(c,"SELECT count(*) FROM baseline_sources WHERE id=$id AND path=$p COLLATE WFD_PATH",("$id",source.Id),("$p",PathPolicy.Normalize(source.Path)));
         return (long)(await cmd.ExecuteScalarAsync())! > 0;
     });
     internal Task CompleteBaselineAsync(SourceFolder source) => Run(async c =>
     {
-        using var cmd = Command(c,"INSERT OR IGNORE INTO baseline_sources(id,path) VALUES($id,$p)",("$id",source.Id),("$p",PathPolicy.Normalize(source.Path)));
+        using var cmd = Command(c,"INSERT OR IGNORE INTO baseline_sources(id,path) SELECT $id,$p WHERE NOT EXISTS(SELECT 1 FROM baseline_sources WHERE id=$id AND path=$p COLLATE WFD_PATH)",("$id",source.Id),("$p",PathPolicy.Normalize(source.Path)));
         await cmd.ExecuteNonQueryAsync(); return true;
     });
     internal Task<bool> HasUnchangedAsync(string sourceId, string path, long size, DateTimeOffset modified) => Run(async c =>
     {
         // A deleted task that never produced a copy has no reliable content signature.
         // Its explicit ignore applies to the source path until the user requests reimport.
-        using var cmd = Command(c, "SELECT archive_path,status FROM records WHERE source_id=$sid AND source_path=$p AND ((status='Ignored' AND archive_path='' AND hash='') OR (size=$s AND modified_ticks=$m AND status IN ('Archived','Ignored','Skipped'))) ORDER BY id DESC LIMIT 1", ("$sid",sourceId),("$p",path),("$s",size),("$m",modified.UtcTicks));
+        using var cmd = Command(c, "SELECT archive_path,status FROM records WHERE source_id=$sid AND source_path=$p COLLATE WFD_PATH AND ((status='Ignored' AND archive_path='' AND hash='') OR (size=$s AND modified_ticks=$m AND status IN ('Archived','Ignored','Skipped'))) ORDER BY id DESC LIMIT 1", ("$sid",sourceId),("$p",path),("$s",size),("$m",modified.UtcTicks));
         bool unchanged;
         using (var r = await cmd.ExecuteReaderAsync())
         {
@@ -179,14 +189,14 @@ public sealed class ArchiveStore
         }
         if (unchanged)
         {
-            using var cleanup = Command(c, "DELETE FROM records WHERE source_id=$sid AND source_path=$p AND temp_path IS NULL AND status IN ('Failed','Missing','Retry')", ("$sid",sourceId),("$p",path));
+            using var cleanup = Command(c, "DELETE FROM records WHERE source_id=$sid AND source_path=$p COLLATE WFD_PATH AND temp_path IS NULL AND status IN ('Failed','Missing','Retry')", ("$sid",sourceId),("$p",path));
             await cleanup.ExecuteNonQueryAsync();
         }
         return unchanged;
     });
     internal Task<ArchiveRecord?> FindContentAsync(string sourceId, string path, string hash) => Run(async c =>
     {
-        using var cmd = Command(c, "SELECT * FROM records WHERE source_id=$sid AND source_path=$p AND hash=$h AND status IN ('Archived','Ignored') ORDER BY id DESC LIMIT 1", ("$sid",sourceId),("$p",path),("$h",hash));
+        using var cmd = Command(c, "SELECT * FROM records WHERE source_id=$sid AND source_path=$p COLLATE WFD_PATH AND hash=$h AND status IN ('Archived','Ignored') ORDER BY id DESC LIMIT 1", ("$sid",sourceId),("$p",path),("$h",hash));
         using var r = await cmd.ExecuteReaderAsync(); return await r.ReadAsync() ? Read(r) : null;
     });
     internal Task UpdateSignatureAsync(long id, long size, DateTimeOffset modified) => Run(async c =>
@@ -194,7 +204,7 @@ public sealed class ArchiveStore
         using var transaction = c.BeginTransaction();
         using var cmd = Command(c, """
             UPDATE records SET size=$s,modified_ticks=$m WHERE id=$id;
-            DELETE FROM records WHERE temp_path IS NULL AND status IN ('Failed','Missing','Retry') AND source_id=(SELECT source_id FROM records WHERE id=$id) AND source_path=(SELECT source_path FROM records WHERE id=$id);
+            DELETE FROM records WHERE temp_path IS NULL AND status IN ('Failed','Missing','Retry') AND source_id=(SELECT source_id FROM records WHERE id=$id) AND source_path=(SELECT source_path FROM records WHERE id=$id) COLLATE WFD_PATH;
             """, ("$s",size),("$m",modified.UtcTicks),("$id",id)); cmd.Transaction = transaction;
         await cmd.ExecuteNonQueryAsync(); await transaction.CommitAsync(); return true;
     });
@@ -214,14 +224,14 @@ public sealed class ArchiveStore
         using var transaction = c.BeginTransaction();
         using var cmd = Command(c, """
             UPDATE records SET status='Archived',temp_path=NULL WHERE id=$id;
-            DELETE FROM records WHERE temp_path IS NULL AND status IN ('Failed','Missing','Retry') AND source_id=(SELECT source_id FROM records WHERE id=$id) AND source_path=(SELECT source_path FROM records WHERE id=$id);
+            DELETE FROM records WHERE temp_path IS NULL AND status IN ('Failed','Missing','Retry') AND source_id=(SELECT source_id FROM records WHERE id=$id) AND source_path=(SELECT source_path FROM records WHERE id=$id) COLLATE WFD_PATH;
             """, ("$id",id)); cmd.Transaction = transaction;
         await cmd.ExecuteNonQueryAsync(); await transaction.CommitAsync(); return true;
     });
     internal Task RecordStateAsync(string sourceId, string path, string status, string? note, long size = 0, DateTimeOffset? modified = null) => Run(async c =>
     {
         using var cmd = Command(c, """
-            DELETE FROM records WHERE source_id=$sid AND source_path=$src AND temp_path IS NULL AND status IN ('Failed','Skipped');
+            DELETE FROM records WHERE source_id=$sid AND source_path=$src COLLATE WFD_PATH AND temp_path IS NULL AND status IN ('Failed','Skipped');
             INSERT INTO records(original_name,source_path,archive_path,source_id,category,extension,size,hash,discovered_ticks,archived_ticks,modified_ticks,status,note)
             VALUES($name,$src,'',$sid,5,$ext,$size,'',$now,0,$mod,$status,$note);
             """, ("$sid",sourceId),("$src",path),("$name",Path.GetFileName(path)),("$ext",Path.GetExtension(path)),("$size",size),
