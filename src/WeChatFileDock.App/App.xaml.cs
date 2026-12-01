@@ -74,6 +74,12 @@ public partial class App : Application
     private async Task SmokeTestAsync()
     {
         if (!Environment.GetCommandLineArgs().Contains("--data-dir")) throw new InvalidOperationException("Smoke testing requires an explicit isolated --data-dir.");
+        if (Environment.GetCommandLineArgs().Contains("--shutdown-failure-probe"))
+        {
+            await Testing.ShutdownPersistenceProbe.ArmAsync(_services!);
+            await ExitAsync();
+            return;
+        }
         if (Environment.GetCommandLineArgs().Contains("--placement-probe"))
         {
             await Testing.PlacementPersistenceProbe.RunAsync(_services!, _dock!);
@@ -211,7 +217,19 @@ public partial class App : Application
         if (_exiting || _dock?.Library.IsDragging == true || _manager?.Library.IsDragging == true) return;
         _exiting = true;
         try { if (_services is not null) await _services.DisposeAsync(); }
-        catch (Exception ex) { Diagnostics.Write("Shutdown failed", ex); }
+        catch (Exception ex)
+        {
+            Environment.ExitCode = 1;
+            var smokeTest = Environment.GetCommandLineArgs().Contains("--smoke-test");
+            StartupFailure.Report(ex, "Shutdown failed", showDialog: !smokeTest,
+                operationMessage: "退出时未能完整保存待处理任务。下次启动可能无法恢复部分尚未归档的变更。");
+            if (smokeTest)
+            {
+                // A result produced before shutdown must not conceal a failed save.
+                try { File.WriteAllText(Path.Combine(SettingsStore.DataDirectory, "shutdown-error.txt"), StartupFailure.FormatException(ex)); }
+                catch (Exception logError) { Diagnostics.Write("Could not write shutdown error file", logError); }
+            }
+        }
         _activationWait?.Unregister(null); _tray?.Dispose();
         _settingsWindow?.Close(); _manager?.Close();
         if (_dock is not null) { _dock.AllowClose = true; _dock.Close(); }

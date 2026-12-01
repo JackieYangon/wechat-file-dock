@@ -10,7 +10,7 @@ internal static class StartupFailure
 {
     private static int _showingDialog;
 
-    public static void Report(Exception exception, string stage, bool showDialog = true)
+    public static void Report(Exception exception, string stage, bool showDialog = true, string? operationMessage = null)
     {
         // Even formatting a third-party exception can fail. Reporting must never hide the
         // original failure or prevent the caller from shutting down safely.
@@ -24,7 +24,7 @@ internal static class StartupFailure
             try { logPath = Path.Combine(Diagnostics.DirectoryPath, "app.log"); }
             catch { }
             MessageBoxW(0,
-                "微信文件坞遇到错误，无法完成启动或当前操作。\n\n" +
+                (operationMessage ?? "微信文件坞遇到错误，无法完成启动或当前操作。") + "\n\n" +
                 "请查看诊断日志，将其中的错误信息提供给开发者：\n" + logPath,
                 "微信文件坞出现错误", 0x00000010 | 0x00002000 | 0x00010000); // ERROR | TASKMODAL | SETFOREGROUND
         }
