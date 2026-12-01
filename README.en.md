@@ -7,7 +7,7 @@
 <p align="center"><b>Keep received files close.</b><br />When a file reaches your computer, the dock keeps a copy. Find it, then drag it into your chat.</p>
 
 <p align="center">
-  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.3"><img src="https://img.shields.io/badge/Version-v0.1.3_Prerelease-555555?style=flat-square" alt="v0.1.3 prerelease" /></a>
+  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.4"><img src="https://img.shields.io/badge/Version-v0.1.4_Prerelease-555555?style=flat-square" alt="v0.1.4 prerelease" /></a>
   <img src="https://img.shields.io/badge/Target-Windows_11_x64-555555?style=flat-square" alt="Windows 11 x64 target" />
   <img src="https://img.shields.io/badge/.NET-10_LTS-555555?style=flat-square" alt=".NET 10 LTS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License" /></a>
@@ -20,11 +20,11 @@
   <a href="https://github.com/JackieYangon/wechat-file-dock/issues">Feedback</a>
 </p>
 
-> The header is an original interaction concept, not an app screenshot. **v0.1.3 has passed isolated automated checks in an ordinary user's interactive desktop session**, covering startup, view creation, archiving while the dock is hidden, restoring a minimized window, and activating the existing instance on a second launch. Visual material checks, actual dragging into WeChat and Explorer, and running on a clean machine without a development SDK remain unverified. See the [validation record](docs/TESTING.md).
+> The header is an original interaction concept, not an app screenshot. **v0.1.4 has passed isolated automated checks in an ordinary user's interactive desktop session**, covering startup, view creation, archiving while the dock is hidden, restoring a minimized window, and activating the existing instance on a second launch. Visual material checks, actual dragging into WeChat and Explorer, and running on a clean machine without a development SDK remain unverified. See the [validation record](docs/TESTING.md).
 
 ## Keep files on your computer, and within reach
 
-WeChat clears its local records when you quit. A few days later you need the same document, so you pick up your phone and forward it to File Transfer again.
+After local WeChat files have been cleared, you need the same document again and have to forward it from your phone.
 
 WeChat File Dock does one simple thing: **after an attachment downloads to your computer, it copies the file into an independent archive.** Clearing WeChat records or quitting WeChat does not delete copies that were successfully archived.
 
@@ -77,7 +77,7 @@ Right-click the tray icon to show or hide the dock, open file management or the 
 
 ## Get and run the app
 
-Download the [v0.1.3 portable ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.3/WeChatFileDock-v0.1.3-win-x64.zip), or visit the [Release page](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.3) for notes and the [SHA256 checksum list](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.3/SHA256SUMS.txt). This is a prerelease; try it with an independent test folder first.
+Download the [v0.1.4 portable ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.4/WeChatFileDock-v0.1.4-win-x64.zip), or visit the [Release page](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.4) for notes and the [SHA256 checksum list](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.4/SHA256SUMS.txt). This is a prerelease; try it with an independent test folder first.
 
 **Extract the entire ZIP and run `WeChatFileDock.exe` inside it.** No installer is required. Do not move the EXE away from its dependencies. After exiting the app, you can move or delete the extracted program folder; default app data and archived files are stored separately and are retained.
 
@@ -109,6 +109,8 @@ Files are organized by source, category, and year/month. Different content with 
 Times shown are archive times or file modification times, **not WeChat message timestamps**. A detected folder is a candidate source, not proof of a currently signed-in account.
 
 ## Scope and limitations
+
+- This prerelease still has known limitations when a source root is recreated or an excluded same-size/same-time replacement is later selected by expanding categories. See the [test record](docs/TESTING.md) for details and progress.
 
 - Discovery uses Windows user folders and common old and new directory layouts without scanning entire drives. Candidates explain the rule used. Custom locations and version differences may require manual selection; actual WeChat version compatibility is still unverified.
 - Classification combines extensions with necessary header recognition. Ordinary documents, common images, audio/video, and archives can be categorized; see [Media recognition](docs/ARCHITECTURE.md#媒体识别) for the precise list. Classification is not proof that every format has been decoded and tested.
