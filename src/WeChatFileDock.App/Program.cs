@@ -25,7 +25,7 @@ internal static class Program
             if (args.Contains("--smoke-test") && !args.Contains("--data-dir")) return 1;
             return StartUi();
         }
-        catch (Exception ex) { Diagnostics.Write("Application bootstrap failed", ex); return 1; }
+        catch (Exception ex) { StartupFailure.Report(ex, "Application bootstrap failed", showDialog: !args.Contains("--smoke-test")); return 1; }
     }
     private static bool ValidateArguments(string[] args)
     {

@@ -15,22 +15,23 @@ public partial class App : Application
     private SettingsWindow? _settingsWindow;
     private TrayService? _tray;
     private Mutex? _instanceMutex;
+    private bool _ownsInstanceMutex;
     private EventWaitHandle? _activation;
     private RegisteredWaitHandle? _activationWait;
     private bool _exiting;
     public App()
     {
         InitializeComponent();
-        UnhandledException += (_, e) => { Diagnostics.Write("Unhandled UI error", e.Exception); };
+        UnhandledException += (_, e) => StartupFailure.Report(e.Exception, "Unhandled UI error", showDialog: !Environment.GetCommandLineArgs().Contains("--smoke-test"));
     }
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
-        var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(SettingsStore.DataDirectory.ToUpperInvariant())))[..20];
-        _instanceMutex = new Mutex(true, @"Local\WeChatFileDock-" + key, out var first);
-        _activation = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\WeChatFileDock-Activate-" + key);
-        if (!first) { _activation.Set(); _activation.Dispose(); _instanceMutex.Dispose(); Exit(); return; }
         try
         {
+            var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(SettingsStore.DataDirectory.ToUpperInvariant())))[..20];
+            _instanceMutex = new Mutex(true, @"Local\WeChatFileDock-" + key, out _ownsInstanceMutex);
+            _activation = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\WeChatFileDock-Activate-" + key);
+            if (!_ownsInstanceMutex) { _activation.Set(); _activation.Dispose(); _instanceMutex.Dispose(); Exit(); return; }
             _services = new AppServices();
             _dock = new DockWindow(_services);
             _activationWait = ThreadPool.RegisterWaitForSingleObject(_activation, (_, _) => _dock.DispatcherQueue.TryEnqueue(() => _dock.ShowDock()), null, Timeout.Infinite, false);
@@ -46,13 +47,36 @@ public partial class App : Application
         }
         catch (Exception ex)
         {
-            Diagnostics.Write("Startup failed", ex);
-            if (Environment.GetCommandLineArgs().Contains("--smoke-test")) { File.WriteAllText(Path.Combine(SettingsStore.DataDirectory, "smoke-error.txt"), ex.ToString()); Environment.ExitCode = 1; await ExitAsync(); return; }
-            if (_dock is null) { Environment.ExitCode = 1; await ExitAsync(); return; }
-            _dock.ShowDock();
-            _dock?.Library.ShowMessage("启动归档失败。已存文件不会被删除，请检查设置或诊断日志。");
-            if (_services is not null) ShowSettings();
+            var smokeTest = Environment.GetCommandLineArgs().Contains("--smoke-test");
+            StartupFailure.Report(ex, "Startup failed", showDialog: !smokeTest && _dock is null);
+            if (smokeTest)
+            {
+                try
+                {
+                    Directory.CreateDirectory(SettingsStore.DataDirectory);
+                    File.WriteAllText(Path.Combine(SettingsStore.DataDirectory, "smoke-error.txt"), StartupFailure.FormatException(ex));
+                }
+                catch (Exception logError) { Diagnostics.Write("Could not write smoke-test error file", logError); }
+            }
+            if (smokeTest || _dock is null) { await ExitAfterStartupFailureAsync(); return; }
+            try
+            {
+                _dock.ShowDock();
+                _dock.Library.ShowMessage("启动归档失败。已存文件不会被删除，请检查设置或诊断日志。");
+                if (_services is not null) ShowSettings();
+            }
+            catch (Exception recoveryError)
+            {
+                StartupFailure.Report(recoveryError, "Startup recovery failed");
+                await ExitAfterStartupFailureAsync();
+            }
         }
+    }
+    private async Task ExitAfterStartupFailureAsync()
+    {
+        Environment.ExitCode = 1;
+        try { await ExitAsync(); }
+        catch (Exception ex) { StartupFailure.Report(ex, "Startup cleanup failed", showDialog: false); Exit(); }
     }
     private async Task SmokeTestAsync()
     {
@@ -76,7 +100,35 @@ public partial class App : Application
         await FileInteractionService.PopulatePackageAsync(package, [item.ArchivePath]);
         var items = await package.GetView().GetStorageItemsAsync();
         if (items.Count != 1 || items[0].Path != item.ArchivePath || package.RequestedOperation != Windows.ApplicationModel.DataTransfer.DataPackageOperation.Copy) throw new IOException("Native file package verification failed.");
-        var result = new { WinUiInitialized = true, ViewsCreated = true, ArchiveSurvivesSourceDeletion = true, StorageItemsRoundTrip = true, TrayRegistered = _tray!.IsRegistered, Interactive = Environment.UserInteractive, VisualOrCrossProcessDragTested = false };
+        // Simulate selection arriving while a database query is in flight. This model
+        // has no timer, so the check is independent of the visible list's refresh cadence.
+        var refreshProbe = new ViewModels.LibraryViewModel(_services);
+        var replaceChecks = 0;
+        await refreshProbe.RefreshAsync(() => ++replaceChecks == 1);
+        if (replaceChecks < 2 || refreshProbe.Files.Count != 0) throw new IOException("Refresh replaced rows after selection was protected.");
+        await refreshProbe.RefreshAsync();
+        if (refreshProbe.Files.Count != 1 || refreshProbe.Files[0].StorageFile?.Path != item.ArchivePath)
+            throw new IOException("Library did not load the archived file handle.");
+        for (var attempt = 0; attempt < 40 && _dock!.Library.ViewModel!.Files.Count == 0; attempt++)
+        {
+            await _dock.Library.RefreshAsync();
+            await Task.Delay(50);
+        }
+        if (_dock!.Library.ViewModel!.Files.All(row => row.Id != item.Id)) throw new IOException("The window's library did not load the archived row.");
+
+        var appDirectory = Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        var modules = process.Modules.Cast<System.Diagnostics.ProcessModule>().ToArray();
+        foreach (var name in new[] { "coreclr.dll", "Microsoft.UI.Xaml.dll", "e_sqlite3.dll" })
+        {
+            var module = modules.FirstOrDefault(candidate => string.Equals(candidate.ModuleName, name, StringComparison.OrdinalIgnoreCase));
+            if (module is null || !Path.GetFullPath(module.FileName).StartsWith(appDirectory, StringComparison.OrdinalIgnoreCase))
+                throw new IOException($"The runtime module {name} was not loaded from this application directory.");
+        }
+        var discovered = await new WeChatFileDock.Core.DiscoveryService().DiscoverAsync();
+        var result = new { WinUiInitialized = true, ViewsCreated = true, ArchiveSurvivesSourceDeletion = true, StorageItemsRoundTrip = true,
+            LibraryRowsLoaded = true, RefreshGuardVerified = true, LocalRuntimeModulesVerified = true, DiscoveredCandidateCount = discovered.Count,
+            TrayRegistered = _tray!.IsRegistered, Interactive = Environment.UserInteractive, VisualOrCrossProcessDragTested = false };
         await File.WriteAllTextAsync(Path.Combine(SettingsStore.DataDirectory, "smoke-result.json"), System.Text.Json.JsonSerializer.Serialize(result, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
         await ExitAsync();
     }
@@ -112,7 +164,8 @@ public partial class App : Application
         _activationWait?.Unregister(null); _activation?.Dispose(); _tray?.Dispose();
         _settingsWindow?.Close(); _manager?.Close();
         if (_dock is not null) { _dock.AllowClose = true; _dock.Close(); }
-        _instanceMutex?.ReleaseMutex(); _instanceMutex?.Dispose();
+        if (_ownsInstanceMutex) { _instanceMutex?.ReleaseMutex(); _ownsInstanceMutex = false; }
+        _instanceMutex?.Dispose();
         Exit();
     }
 }

@@ -19,6 +19,11 @@ try {
         }
     }
     & (Join-Path $PSScriptRoot 'verify-runtime.ps1') -PublishDirectory $publishDirectory
+    # XAML binaries are embedded in the app PRI, not in WeChatFileDock.dll.
+    $appPri = Join-Path $publishDirectory 'WeChatFileDock.pri'
+    if (-not (Test-Path -LiteralPath $appPri -PathType Leaf) -or (Get-Item -LiteralPath $appPri).Length -eq 0) {
+        throw 'Published output is missing the application XAML resource index WeChatFileDock.pri. ZIP was not created.'
+    }
     foreach ($document in @('README.md','README.en.md','LICENSE')) {
         if (Test-Path -LiteralPath (Join-Path $repoRoot $document)) {
             Copy-Item -LiteralPath (Join-Path $repoRoot $document) -Destination $publishDirectory

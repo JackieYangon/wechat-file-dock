@@ -9,13 +9,20 @@ public sealed class AppServices : IAsyncDisposable
     public DockSettings Settings { get; private set; } = SettingsStore.Load();
     public ArchiveStore Store { get; } = new(Path.Combine(SettingsStore.DataDirectory, "index.sqlite"));
     public ArchiveEngine? Engine { get; private set; }
+    public bool IsInitialized { get; private set; }
     public string Status { get; private set; } = "选择来源目录，开始保留文件";
     public event EventHandler? Changed;
     public event EventHandler? SettingsChanged;
     public async Task InitializeAsync()
     {
         await _lifecycle.WaitAsync();
-        try { if (_disposed) return; await Store.InitializeAsync(); if (Settings.SetupComplete) await RestartEngineAsync(); }
+        try
+        {
+            if (_disposed) return;
+            await Store.InitializeAsync();
+            IsInitialized = true;
+            if (Settings.SetupComplete) await RestartEngineAsync();
+        }
         finally { _lifecycle.Release(); }
     }
     public async Task ApplyAsync(DockSettings settings)

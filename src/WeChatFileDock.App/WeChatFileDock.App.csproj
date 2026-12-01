@@ -11,4 +11,18 @@
 </PropertyGroup>
 <ItemGroup><PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001"/><PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.9457"/></ItemGroup>
 <ItemGroup><ProjectReference Include="../WeChatFileDock.Core/WeChatFileDock.Core.csproj"/></ItemGroup>
+<!-- The unpackaged MRT Core build generates the app PRI but does not publish it.
+     It contains App.xaml and Views/*.xaml as embedded XBF resources.
+     See https://github.com/microsoft/WindowsAppSDK/issues/6720. -->
+<Target Name="IncludeApplicationPriInPublish" BeforeTargets="ComputeResolvedFilesToPublishList"
+        Condition="'$(WindowsPackageType)' == 'None' and '$(CopyBuildOutputToPublishDirectory)' == 'true'">
+  <Error Condition="!Exists('$(ProjectPriFullPath)')"
+         Text="The application XAML resource index is missing: $(ProjectPriFullPath). Build the application before publishing."/>
+  <ItemGroup>
+    <ResolvedFileToPublish Include="$(ProjectPriFullPath)" Exclude="@(ResolvedFileToPublish)">
+      <RelativePath>$(ProjectPriFileName)</RelativePath>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </ResolvedFileToPublish>
+  </ItemGroup>
+</Target>
 </Project>

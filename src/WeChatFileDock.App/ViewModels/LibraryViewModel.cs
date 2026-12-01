@@ -54,22 +54,30 @@ public sealed class LibraryViewModel(AppServices services) : ObservableModel
     public string Summary { get => _summary; private set { _summary = value; Notify(); } }
     private string _status = "";
     public string Status { get => _status; private set { _status = value; Notify(); } }
-    public async Task RefreshAsync()
+    private ArchiveQuery CurrentQuery() => new(Search, Category, SourceId, Since, Sort, Page * 80, 80);
+    public async Task RefreshAsync(Func<bool>? canReplaceRows = null)
     {
-        if (_refreshing || IsDragging) return;
+        if (_refreshing || IsDragging || canReplaceRows?.Invoke() == false) return;
+        if (!services.IsInitialized)
+        {
+            Status = "正在准备归档索引…";
+            return;
+        }
         _refreshing = true;
         try
         {
-            var records = await services.Store.QueryAsync(new ArchiveQuery(Search, Category, SourceId, Since, Sort, Page * 80, 80));
+            var query = CurrentQuery();
+            var records = await services.Store.QueryAsync(query);
             var stats = await services.Store.StatisticsAsync();
             Summary = $"{stats.Count} 个归档 · {FileItemViewModel.FormatSize(stats.TotalBytes)}" + (stats.FailedCount > 0 ? $" · {stats.FailedCount} 个待处理" : "");
             Status = services.Status;
-            if (IsDragging) return;
+            if (IsDragging || canReplaceRows?.Invoke() == false || query != CurrentQuery()) return;
             var unchanged = Files.Count == records.Count && Files.Zip(records).All(pair => pair.First.Record == pair.Second);
             if (unchanged) return;
             var rows = records.Select(r => new FileItemViewModel(r)).ToList();
             await Task.WhenAll(rows.Select(r => r.PrepareFileAsync()));
-            if (IsDragging) return;
+            // Selection or filters may have changed while storage handles were loading.
+            if (IsDragging || canReplaceRows?.Invoke() == false || query != CurrentQuery()) return;
             Files.Clear();
             foreach (var row in rows) Files.Add(row);
         }
