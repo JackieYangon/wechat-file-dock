@@ -19,7 +19,14 @@ public sealed class ArchiveStore
     private Task<T> Run<T>(Func<SqliteConnection, Task<T>> operation) => Task.Run(async () =>
     {
         await _gate.WaitAsync();
-        try { using var c = new SqliteConnection(_connectionString); await c.OpenAsync(); return await operation(c); }
+        try
+        {
+            using var c = new SqliteConnection(_connectionString); await c.OpenAsync();
+            // Match PathPolicy for every connection, including non-ASCII Windows names.
+            // SQLite's built-in NOCASE handles ASCII letters only.
+            c.CreateCollation("WFD_PATH", (left, right) => StringComparer.OrdinalIgnoreCase.Compare(left, right));
+            return await operation(c);
+        }
         finally { _gate.Release(); }
     });
     internal static SqliteCommand Command(SqliteConnection c, string sql, params (string, object?)[] values)
@@ -58,9 +65,6 @@ public sealed class ArchiveStore
         var previous = previousSources?.ToArray() ?? [];
         return Run<IReadOnlyList<SourceFolder>>(async c =>
         {
-            // Windows path identity is ordinal and case-insensitive, including non-ASCII
-            // names. SQLite's built-in NOCASE alone only handles ASCII letters.
-            c.CreateCollation("WFD_PATH", (left, right) => StringComparer.OrdinalIgnoreCase.Compare(left, right));
             using var transaction = c.BeginTransaction();
             var resolved = new List<SourceFolder>(requested.Length);
             foreach (var source in requested)
@@ -251,7 +255,7 @@ public sealed class ArchiveStore
     public Task<ArchiveStatistics> StatisticsAsync() => Run(async c =>
     {
         long count=0,bytes=0,failed=0,ignored=0;
-        using(var files=Command(c,"SELECT archive_path,max(size),count(*) FROM records WHERE status='Archived' GROUP BY archive_path"))
+        using(var files=Command(c,"SELECT archive_path,max(size),count(*) FROM records WHERE status='Archived' GROUP BY archive_path COLLATE WFD_PATH"))
         using(var r=await files.ExecuteReaderAsync())
         {
             while(await r.ReadAsync())
@@ -282,7 +286,7 @@ public sealed class ArchiveStore
         string archivePath;
         using(var get=Command(c,"SELECT archive_path FROM records WHERE id=$id",("$id",id))) archivePath = (string?)await get.ExecuteScalarAsync() ?? throw new FileNotFoundException("找不到此归档记录。");
         var affected=new List<(long Id,string Status,string? TemporaryPath)>();
-        using(var get=Command(c,string.IsNullOrEmpty(archivePath) ? "SELECT id,status,temp_path FROM records WHERE id=$id" : "SELECT id,status,temp_path FROM records WHERE archive_path=$p",("$id",id),("$p",archivePath)))
+        using(var get=Command(c,string.IsNullOrEmpty(archivePath) ? "SELECT id,status,temp_path FROM records WHERE id=$id" : "SELECT id,status,temp_path FROM records WHERE archive_path=$p COLLATE WFD_PATH",("$id",id),("$p",archivePath)))
         using(var r=await get.ExecuteReaderAsync())
             while(await r.ReadAsync()) affected.Add((r.GetInt64(0),r.GetString(1),r.IsDBNull(2)?null:r.GetString(2)));
         if (!string.IsNullOrEmpty(archivePath))
@@ -291,7 +295,7 @@ public sealed class ArchiveStore
             using(var roots=Command(c,"SELECT path FROM archive_roots")) using(var r=await roots.ExecuteReaderAsync()) while(await r.ReadAsync()) allowed |= PathPolicy.IsWithin(archivePath,r.GetString(0));
             if(!allowed) throw new IOException("副本路径不在已登记的归档目录中，已拒绝删除。");
             PathPolicy.RejectLinks(archivePath);
-            using(var mark=Command(c,"UPDATE records SET status='Deleting' WHERE archive_path=$p",("$p",archivePath))) await mark.ExecuteNonQueryAsync();
+            using(var mark=Command(c,"UPDATE records SET status='Deleting' WHERE archive_path=$p COLLATE WFD_PATH",("$p",archivePath))) await mark.ExecuteNonQueryAsync();
             try { if(File.Exists(archivePath)) File.Delete(archivePath); }
             catch
             {
@@ -303,7 +307,7 @@ public sealed class ArchiveStore
                 }
                 await transaction.CommitAsync(); throw;
             }
-            using(var mark=Command(c,"UPDATE records SET status='Ignored',temp_path=NULL,note='用户删除了归档副本。' WHERE archive_path=$p",("$p",archivePath))) await mark.ExecuteNonQueryAsync();
+            using(var mark=Command(c,"UPDATE records SET status='Ignored',temp_path=NULL,note='用户删除了归档副本。' WHERE archive_path=$p COLLATE WFD_PATH",("$p",archivePath))) await mark.ExecuteNonQueryAsync();
         }
         else { using var mark=Command(c,"UPDATE records SET status='Ignored',temp_path=NULL WHERE id=$id",("$id",id)); await mark.ExecuteNonQueryAsync(); }
         await CleanupDetachedTemporaryFilesAsync(c,affected.Where(p=>p.TemporaryPath!=null).Select(p=>p.TemporaryPath!));
@@ -326,7 +330,7 @@ public sealed class ArchiveStore
         using(var r=await get.ExecuteReaderAsync()) while(await r.ReadAsync()) roots.Add(r.GetString(0));
         foreach(var path in paths.Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            using(var refs=Command(c,"SELECT count(*) FROM records WHERE temp_path=$p COLLATE NOCASE OR archive_path=$p COLLATE NOCASE",("$p",path)))
+            using(var refs=Command(c,"SELECT count(*) FROM records WHERE temp_path=$p COLLATE WFD_PATH OR archive_path=$p COLLATE WFD_PATH",("$p",path)))
                 if((long)(await refs.ExecuteScalarAsync())!>0) continue;
             try
             {

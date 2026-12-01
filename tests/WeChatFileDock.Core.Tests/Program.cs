@@ -36,6 +36,9 @@ var tests=new List<(string Name,Func<Task> Run)>
     ("zero-length document and Unicode filenames round trip",UnicodeAndEmpty),
     ("thumbnail and temporary files are excluded",ExcludedFiles),
     ("shared physical copy deletion ignores all references",SharedCopyDeletion),
+    ("ASCII case-equivalent archive paths share deletion and byte accounting",()=>CaseEquivalentArchivePaths("Shared.txt","shared.txt")),
+    ("non-ASCII case-equivalent archive paths share deletion and byte accounting",()=>CaseEquivalentArchivePaths("Ä.txt","ä.txt")),
+    ("case-equivalent temporary references preserve shared staged files",CaseEquivalentTemporaryReferences),
     ("failed deletion preserves visible archived records",FailedDeletion),
     ("deleting an unsigned failed task ignores its path until reimport",DeletedFailedTaskStaysIgnored),
     ("failed shared-copy deletion restores every prior state",FailedDeletionPreservesPriorStates),
@@ -438,6 +441,53 @@ static async Task SharedCopyDeletion()
     Check(a!.ArchivePath==b!.ArchivePath,"Same target content not deduplicated");
     await f.Store.DeleteAsync(a.Id); await f.Engine.ArchiveFileAsync(p,"account"); await f.Engine.ArchiveFileAsync(q,"account");
     Check((await f.Store.StatisticsAsync()).IgnoredCount==2 && !File.Exists(a.ArchivePath),"Shared reference resurrected deleted copy");
+}
+static async Task CaseEquivalentArchivePaths(string upperName,string lowerName)
+{
+    await using var f=await Fixture.Create();
+    string firstSource=await f.Write("first/"+upperName,"same physical archive"),secondSource=await f.Write("second/"+lowerName,"same physical archive");
+    File.SetLastWriteTimeUtc(secondSource,File.GetLastWriteTimeUtc(firstSource));
+    var first=(await f.Engine.ArchiveFileAsync(firstSource,"account"))!;
+    var second=(await f.Engine.ArchiveFileAsync(secondSource,"account"))!;
+    Check(!first.ArchivePath.Equals(second.ArchivePath,StringComparison.Ordinal) && first.ArchivePath.Equals(second.ArchivePath,StringComparison.OrdinalIgnoreCase),"Fixture paths were not case variants");
+    Check(File.Exists(first.ArchivePath) && File.Exists(second.ArchivePath) && Directory.GetFiles(f.Archive,"*",SearchOption.AllDirectories).Length==1,"Case variants did not resolve to one physical file on this filesystem");
+    Check(await ArchiveEngine.HashAsync(first.ArchivePath)==first.ContentHash && await ArchiveEngine.HashAsync(second.ArchivePath)==first.ContentHash,"Case variants did not expose the same archived content");
+    var before=await f.Store.StatisticsAsync();
+    Check(before.Count==2 && before.TotalBytes==first.Size,"Case variants counted one physical archive's bytes more than once");
+    using(var locked=new FileStream(first.ArchivePath,FileMode.Open,FileAccess.Read,FileShare.Read))
+    {
+        try { await f.Store.DeleteAsync(second.Id); throw new Exception("Locked case-alias deletion unexpectedly succeeded"); } catch(IOException) {}
+        Check((await f.Store.QueryAsync()).Count(r=>r.Status=="Archived")==2,"Failed case-alias deletion did not restore both references");
+    }
+    await f.Store.DeleteAsync(first.Id);
+    var deleted=await f.Store.StatisticsAsync();
+    Check(deleted.Count==0 && deleted.TotalBytes==0 && deleted.FailedCount==0 && deleted.IgnoredCount==2,"Deletion did not ignore every case-equivalent reference");
+    Check(!File.Exists(first.ArchivePath) && !File.Exists(second.ArchivePath),"Deleting one alias did not remove their shared physical file");
+    await f.Engine.ArchiveFileAsync(firstSource,"account"); await f.Engine.ArchiveFileAsync(secondSource,"account");
+    var reopened=new ArchiveStore(f.Db); await reopened.InitializeAsync();
+    Check((await reopened.QueryAsync()).Count==0 && (await reopened.StatisticsAsync()).IgnoredCount==2 && Directory.GetFiles(f.Archive,"*",SearchOption.AllDirectories).Length==0,"A case-equivalent reference resurrected the deleted physical archive");
+    Check(await ArchiveEngine.HashAsync(firstSource)==first.ContentHash && await ArchiveEngine.HashAsync(secondSource)==first.ContentHash,"Case-alias deletion changed a source file");
+}
+static async Task CaseEquivalentTemporaryReferences()
+{
+    foreach(var names in new[]{("Shared","shared"),("Ä","ä")})
+    {
+        await using var f=await Fixture.Create();
+        string source=await f.Write("staging.txt","shared durable staging");
+        string firstTemp=Path.Combine(f.Archive,".wfd-"+names.Item1+".partial"),secondTemp=Path.Combine(f.Archive,".wfd-"+names.Item2+".partial");
+        File.Copy(source,firstTemp);
+        Check(File.Exists(secondTemp) && Directory.GetFiles(f.Archive).Length==1,"Staging aliases were not one physical file");
+        var first=new ArchiveRecord(0,"staging.txt",source,Path.Combine(f.Archive,"deleted.txt"),"account",FileCategory.Document,".txt",new FileInfo(firstTemp).Length,await ArchiveEngine.HashAsync(firstTemp),DateTimeOffset.UtcNow,DateTimeOffset.UtcNow,File.GetLastWriteTimeUtc(source),"Pending",null);
+        long firstId=await f.Store.PrepareAsync(first,firstTemp); await f.Store.SetStatusAsync(firstId,"Failed","Visible failed staging fixture");
+        string retained=Path.Combine(f.Archive,"retained.txt");
+        long secondId=await f.Store.PrepareAsync(first with {SourcePath=Path.Combine(f.Source,"other.txt"),ArchivePath=retained},secondTemp);
+        await f.Store.DeleteAsync(firstId);
+        Check(File.Exists(firstTemp) && File.Exists(secondTemp),"Deleting a staged alias removed another active record's case-equivalent temporary file");
+        await f.Engine.RecoverAsync();
+        var rows=await f.Store.QueryAsync();
+        Check(rows.Count==1 && rows[0].Id==secondId && rows[0].Status=="Archived" && await ArchiveEngine.HashAsync(retained)==first.ContentHash,"Case-equivalent shared staging did not recover intact");
+        Check((await f.Store.StatisticsAsync()).IgnoredCount==1,"Recovery revived the deleted staged record");
+    }
 }
 static async Task FailedDeletion()
 {

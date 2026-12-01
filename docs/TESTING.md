@@ -8,7 +8,7 @@
 
 | 项目 | 状态与证据 |
 | --- | --- |
-| 归档自动测试 | 40/40 通过；覆盖离线来源基线、补扫和警告、取消后继续监听、历史来源编号迁移，以及删除失败状态回滚、暂存删除不复活、锁定删除重试和失败任务路径忽略 |
+| 归档自动测试 | 43/43 通过；覆盖离线来源基线、补扫和警告、取消后继续监听、历史来源编号迁移，以及删除失败状态回滚、暂存删除不复活、锁定删除重试和失败任务路径忽略；新增 ASCII/非 ASCII 大小写共享副本删除、空间去重和共享暂存保护 |
 | 设置服务回归 | 10/10 独立子进程场景通过：保存/启动失败回滚、暂停与来源警告、损坏配置备份、被占用配置保留、合法离线与 BOM 配置、首次配置，以及运行中移除重加来源后仍保留忽略并正常监听 |
 | Native 自动测试 | Session 0 的 13 项断言及 Session 1 的 14 项断言通过；包括中文/空格、多文件 Copy/StorageItems、托盘注册/定位/释放、负坐标菜单锚点。非交互会话的图标显示检查明确 SKIP |
 | WinUI 构建与 ZIP | Release x64 自包含发布成功；ZIP 527 条目，应用 PRI 与编译目录的 SHA256 相同，内嵌三个 XBF |
@@ -24,6 +24,8 @@
 | 干净 Windows 解压运行 | 未验证；仍需无开发 SDK 的独立机器验收 |
 
 `--smoke-test` 的实际结果包括 `WinUiInitialized`、`ViewsCreated`、`ArchiveSurvivesSourceDeletion`、`StorageItemsRoundTrip`、`LibraryRowsLoaded`、`RefreshGuardVerified`、`HiddenWindowMonitoring`、`MinimizedWindowRestored`、`DuplicateInstanceActivated`、`LocalRuntimeModulesVerified`、`TrayRegistered` 和 `Interactive` 为 true；`VisualOrCrossProcessDragTested` 明确为 false。测试只删除独立测试来源中的合成文件，没有修改微信数据或发送消息。
+
+v0.1.1 发布包另被独立夹具确认存在大小写关联缺陷：`Shared.txt` / `shared.txt` 指向同一个 Windows 文件时，删除只忽略其中一个引用，另一个引用会在补扫时重建副本。v0.1.2 新增的三个回归在修复前得到 40/43，修复后 43/43；同时覆盖 `Ä` / `ä` 的非 ASCII 大小写、锁定删除回滚和共享暂存引用。测试先确认实际只有一个物理文件，再检查删除后不复活和源哈希不变。
 
 已重现并修复两个启动问题：
 

@@ -1,6 +1,6 @@
 # 构建、运行与打包
 
-主要目标是 Windows 11 x64。v0.1.1 以免安装 ZIP 预发布，已通过普通用户交互桌面会话的隔离自动自检。材质目视、向微信和资源管理器实际拖放、无开发 SDK 的干净机器运行仍未验证。
+主要目标是 Windows 11 x64。v0.1.2 以免安装 ZIP 预发布，已通过普通用户交互桌面会话的隔离自动自检。材质目视、向微信和资源管理器实际拖放、无开发 SDK 的干净机器运行仍未验证。
 
 ## 固定工具链
 
@@ -46,7 +46,7 @@ Core、Services 与 Native 测试均为控制台验收程序，任何断言失�
 
 ## 可选：交互桌面隔离烟测
 
-v0.1.1 已在普通用户的交互式 Windows 11 桌面（Session 1）通过隔离自动自检，覆盖 WinUI 和三类窗口创建、归档文件在源文件删除后仍存在、StorageItems 数据包、列表加载与选择保护、隐藏窗口后的自动归档、最小化恢复、重复启动激活已有实例，以及运行库从应用目录加载。非交互 Session 0 仍明确返回 SKIP，不能计为 GUI 通过。完整记录见 [TESTING](TESTING.md)。
+v0.1.2 已在普通用户的交互式 Windows 11 桌面（Session 1）通过隔离自动自检，覆盖 WinUI 和三类窗口创建、归档文件在源文件删除后仍存在、StorageItems 数据包、列表加载与选择保护、隐藏窗口后的自动归档、最小化恢复、重复启动激活已有实例，以及运行库从应用目录加载。非交互 Session 0 仍明确返回 SKIP，不能计为 GUI 通过。完整记录见 [TESTING](TESTING.md)。
 
 在普通用户交互式 Windows 11 桌面，可从仓库或发布包目录运行：
 
@@ -59,9 +59,9 @@ powershell -ExecutionPolicy Bypass -File scripts/smoke.ps1 `
 
 ## 下载预发布版
 
-[v0.1.1 Release](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.1) 提供：
+[v0.1.2 Release](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.2) 提供：
 
-- `WeChatFileDock-v0.1.1-win-x64.zip`：完整自包含程序目录，解压后运行其中的 `WeChatFileDock.exe`。
+- `WeChatFileDock-v0.1.2-win-x64.zip`：完整自包含程序目录，解压后运行其中的 `WeChatFileDock.exe`。
 - `SHA256SUMS.txt`：发布资产的 SHA256 清单。用 `Get-FileHash -Algorithm SHA256 <ZIP路径>` 核对结果。
 
 该版本不提供安装器。ZIP 中的 EXE 是应用入口，必须与同目录依赖一起保留。默认配置和归档在 `%LOCALAPPDATA%\WeChatFileDock`；退出后删除解压目录不会删除这些数据。
