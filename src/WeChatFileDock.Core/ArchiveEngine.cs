@@ -18,6 +18,11 @@ public sealed class ArchiveEngine : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly Dictionary<string, FileSystemWatcher> _watchers = new(StringComparer.OrdinalIgnoreCase);
     private Task? _worker, _periodic, _initialScan;
+    private readonly object _scanStateLock = new();
+    private CancellationTokenSource? _activeScan;
+    private ScanProgress _currentProgress = new(0,null,false);
+    public ScanProgress CurrentScanProgress => Volatile.Read(ref _currentProgress);
+    public bool IsRunning => _started && !_stop.IsCancellationRequested;
     private volatile bool _paused;
     private bool _started;
     public bool IsPaused => _paused;
@@ -39,27 +44,45 @@ public sealed class ArchiveEngine : IAsyncDisposable
         await _store.InitializeAsync();
         Directory.CreateDirectory(_root); PathPolicy.Validate(_root,_sources);
         await _store.RegisterArchiveRootAsync(_root);
+        foreach(var priorRoot in await _store.ArchiveRootsAsync()) PathPolicy.Validate(priorRoot,_sources);
         await RecoverAsync(_stop.Token);
         // Baseline before watchers, then a full scan catches files arriving during watcher setup.
         if(!importExisting)
         {
-            await Task.Run(async () =>
+            await _scanGate.WaitAsync(_stop.Token);
+            using var baseline=CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+            lock(_scanStateLock) _activeScan=baseline;
+            int count=0;
+            try
             {
-                int count=0;
-                foreach(var source in _sources)
+                ReportProgress(new(0,null,true)); Report("正在记录已有文件；这些文件不会自动导入…");
+                await Task.Run(async () =>
                 {
-                    if(await _store.HasBaselineAsync(source) || !Directory.Exists(source.Path)) continue;
-                    foreach(var file in PathPolicy.EnumerateFiles(source.Path, ex=>_log.Write("建立现有文件基线失败",ex),_stop.Token))
+                    foreach(var source in _sources)
                     {
-                        var info=new FileInfo(file);
-                        if(info.Exists && !await _store.HasUnchangedAsync(source.Id,file,info.Length,info.LastWriteTimeUtc))
-                            await _store.RecordStateAsync(source.Id,file,"Skipped","首次配置选择不导入已有文件。",info.Length,info.LastWriteTimeUtc);
-                        if(++count % 100 == 0) ScanProgressChanged?.Invoke(this,new(count,null,true));
+                        if(await _store.HasBaselineAsync(source) || !Directory.Exists(source.Path)) continue;
+                        foreach(var file in PathPolicy.EnumerateFiles(source.Path, ex=>_log.Write("建立现有文件基线失败",ex),baseline.Token))
+                        {
+                            baseline.Token.ThrowIfCancellationRequested();
+                            var info=new FileInfo(file);
+                            if(info.Exists && !await _store.HasUnchangedAsync(source.Id,file,info.Length,info.LastWriteTimeUtc))
+                                await _store.RecordStateAsync(source.Id,file,"Skipped","首次配置选择不导入已有文件。",info.Length,info.LastWriteTimeUtc);
+                            if(++count % 100 == 0) { ReportProgress(new(count,null,true)); Report($"正在记录已有文件：{count} 个…"); }
+                        }
+                        await _store.CompleteBaselineAsync(source);
                     }
-                    await _store.CompleteBaselineAsync(source);
-                }
-                ScanProgressChanged?.Invoke(this,new(count,null,false));
-            },_stop.Token);
+                },baseline.Token);
+            }
+            catch(OperationCanceledException) when(!_stop.IsCancellationRequested)
+            {
+                Report("已有文件基线已取消，尚未开始监控；请重新开始归档以完成范围确认。"); return;
+            }
+            finally
+            {
+                lock(_scanStateLock) if(ReferenceEquals(_activeScan,baseline)) _activeScan=null;
+                ReportProgress(new(count,null,false));
+                _scanGate.Release();
+            }
         }
         _started=true;
         _worker=Task.Run(WorkerAsync);
@@ -71,15 +94,18 @@ public sealed class ArchiveEngine : IAsyncDisposable
     public void Pause() { _paused=true; Report("已暂停归档；已有文件仍可使用。正在提交的副本会安全完成。"); }
     public void Resume() { _paused=false; Report("已恢复归档。"); }
     private void Report(string message) => StatusChanged?.Invoke(this,message);
+    private void ReportProgress(ScanProgress progress) { Volatile.Write(ref _currentProgress,progress); ScanProgressChanged?.Invoke(this,progress); }
+    public void CancelScan() { lock(_scanStateLock) _activeScan?.Cancel(); }
     public async Task ScanAsync(CancellationToken token = default)
     {
         using var linked=CancellationTokenSource.CreateLinkedTokenSource(token,_stop.Token);
         var ct=linked.Token;
         if(!await _scanGate.WaitAsync(0,ct)) { Report("已有扫描正在进行。"); return; }
+        lock(_scanStateLock) _activeScan=linked;
         int count=0;
         try
         {
-            ScanProgressChanged?.Invoke(this,new(0,null,true)); Report("正在扫描来源目录…");
+            ReportProgress(new(0,null,true)); Report("正在扫描来源目录…");
             await Task.Run(async () =>
             {
                 foreach(var source in _sources)
@@ -89,7 +115,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
                     foreach(var file in PathPolicy.EnumerateFiles(source.Path,ex=>{_log.Write("扫描目录失败",ex); Report("部分目录无法访问，请查看日志或重新选择来源。");},ct))
                     {
                         await EnqueueAsync(file,source.Id,ct);
-                        if(++count % 100 == 0) ScanProgressChanged?.Invoke(this,new(count,null,true));
+                        if(++count % 100 == 0) { ReportProgress(new(count,null,true)); Report($"正在扫描：发现 {count} 个文件，等待归档 {PendingCount} 个…"); }
                     }
                 }
             },ct);
@@ -97,7 +123,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
         }
         catch(OperationCanceledException) { Report("扫描已取消；已入队的任务将继续处理。"); }
         catch(Exception ex) { _log.Write("扫描失败",ex); Report("扫描未完成，请检查来源权限并重试。"); }
-        finally { ScanProgressChanged?.Invoke(this,new(count,null,false)); _scanGate.Release(); }
+        finally { lock(_scanStateLock) if(ReferenceEquals(_activeScan,linked)) _activeScan=null; ReportProgress(new(count,null,false)); _scanGate.Release(); }
     }
     private void Enqueue(string path,string sourceId)
     {
@@ -191,11 +217,12 @@ public sealed class ArchiveEngine : IAsyncDisposable
         try
         {
             PathPolicy.Validate(_root,_sources); PathPolicy.RejectLinks(sourcePath);
+            var discovered=await _store.RememberDiscoveryAsync(sourceId,sourcePath);
             Exception? last=null;
             for(int attempt=0; attempt<_options.RetryCount; attempt++)
             {
                 ct.ThrowIfCancellationRequested();
-                try { return await CopyStableAsync(sourcePath,source,ct); }
+                try { return await CopyStableAsync(sourcePath,source,discovered,ct); }
                 catch(Exception ex) when(ex is IOException or UnauthorizedAccessException)
                 {
                     last=ex;
@@ -209,7 +236,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
         }
         finally { _copyGate.Release(); }
     }
-    private async Task<ArchiveRecord?> CopyStableAsync(string path,SourceFolder source,CancellationToken ct)
+    private async Task<ArchiveRecord?> CopyStableAsync(string path,SourceFolder source,DateTimeOffset discovered,CancellationToken ct)
     {
         var before=new FileInfo(path); if(!before.Exists) throw new FileNotFoundException("来源文件不存在。",path);
         long size=before.Length; DateTimeOffset modified=before.LastWriteTimeUtc;
@@ -257,13 +284,13 @@ public sealed class ArchiveEngine : IAsyncDisposable
             if(File.Exists(destination) && await HashAsync(destination,ct)!=hash)
                 destination=Path.Combine(directory,Path.GetFileNameWithoutExtension(name)+"~"+hash+Path.GetExtension(name));
             if(File.Exists(destination) && await HashAsync(destination,ct)!=hash) throw new IOException("目标文件名冲突，现有归档未被覆盖。");
-            var record=new ArchiveRecord(0,Path.GetFileName(path),path,destination,source.Id,classification.Category,Path.GetExtension(path),size,hash,DateTimeOffset.UtcNow,DateTimeOffset.UtcNow,modified,"Pending",classification.Note);
+            var record=new ArchiveRecord(0,Path.GetFileName(path),path,destination,source.Id,classification.Category,Path.GetExtension(path),size,hash,discovered,DateTimeOffset.UtcNow,modified,"Pending",classification.Note);
             preparedId=await _store.PrepareAsync(record,temporary);
             ct.ThrowIfCancellationRequested();
             // The durable Pending row precedes the atomic same-volume rename, allowing crash recovery even if the source disappears.
             PathPolicy.RejectLinks(destination);
             if(File.Exists(destination)) File.Delete(temporary); else File.Move(temporary,destination,false);
-            await _store.CompleteAsync(preparedId.Value);
+            await CompleteVerifiedAsync(record with { Id=preparedId.Value },ct);
             Changed?.Invoke(this,EventArgs.Empty);
             Report($"已归档：{record.OriginalName} · 等待 {Math.Max(0,PendingCount-1)} 个");
             return record with { Id=preparedId.Value,Status="Archived" };
@@ -274,39 +301,47 @@ public sealed class ArchiveEngine : IAsyncDisposable
             if(preparedId==null && File.Exists(temporary)) File.Delete(temporary);
         }
     }
+    private async Task CompleteVerifiedAsync(ArchiveRecord record,CancellationToken ct)
+    {
+        PathPolicy.RejectLinks(record.ArchivePath);
+        await using var locked=new FileStream(record.ArchivePath,FileMode.Open,FileAccess.Read,FileShare.Read,1024*1024,FileOptions.Asynchronous|FileOptions.SequentialScan);
+        var hash=Convert.ToHexString(await SHA256.HashDataAsync(locked,ct)).ToLowerInvariant();
+        if(locked.Length!=record.Size || hash!=record.ContentHash) throw new IOException("最终副本校验失败，未标记已归档。");
+        await _store.CompleteAsync(record.Id);
+    }
     public static async Task<string> HashAsync(string path,CancellationToken ct=default)
     {
         await using var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,1024*1024,FileOptions.Asynchronous|FileOptions.SequentialScan);
         return Convert.ToHexString(await SHA256.HashDataAsync(stream,ct)).ToLowerInvariant();
     }
-    public async Task RecoverAsync(CancellationToken ct=default)
+    public Task RecoverAsync(CancellationToken ct=default) => Task.Run(()=>RecoverCoreAsync(ct),ct);
+    private async Task RecoverCoreAsync(CancellationToken ct)
     {
+        var roots=await _store.ArchiveRootsAsync();
         foreach(var (record,temp) in await _store.PendingAsync())
         {
             ct.ThrowIfCancellationRequested();
             try
             {
-                // Only touch files in this engine's archive; old archive roots remain readable in the index.
-                if(!PathPolicy.IsWithin(record.ArchivePath,_root)) continue;
+                // Registered prior roots remain recoverable after a settings change.
+                if(!roots.Any(root=>PathPolicy.IsWithin(record.ArchivePath,root))) continue;
                 PathPolicy.RejectLinks(record.ArchivePath);
                 if(record.Status=="Deleting") { await _store.DeleteAsync(record.Id); continue; }
                 bool valid=File.Exists(record.ArchivePath) && new FileInfo(record.ArchivePath).Length==record.Size && await HashAsync(record.ArchivePath,ct)==record.ContentHash;
-                if(!valid && !File.Exists(record.ArchivePath) && temp!=null && PathPolicy.IsWithin(temp,_root) && File.Exists(temp))
+                if(!valid && !File.Exists(record.ArchivePath) && temp!=null && roots.Any(root=>PathPolicy.IsWithin(temp,root)) && File.Exists(temp))
                 {
                     PathPolicy.RejectLinks(temp);
                     if(new FileInfo(temp).Length==record.Size && await HashAsync(temp,ct)==record.ContentHash)
                     { File.Move(temp,record.ArchivePath,false); valid=true; }
                 }
-                if(valid) await _store.CompleteAsync(record.Id);
+                if(valid) await CompleteVerifiedAsync(record,ct);
                 else await _store.SetStatusAsync(record.Id,"Failed","上次归档中断；没有通过校验的完整副本，将在来源可用时重试。");
             }
             catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { _log.Write("恢复归档失败",ex); await _store.SetStatusAsync(record.Id,"Failed","上次归档未恢复，请检查目标空间和权限。"); }
         }
         // Orphan staging files can only be produced by this app and are not valid archives.
-        foreach(var file in PathPolicy.EnumerateFiles(_root,ex=>_log.Write("清理临时副本失败",ex),ct))
-        { /* Normal enumeration excludes .partial; explicit cleanup below only visits trusted directory paths. */ }
         var protectedTemps = (await _store.PendingAsync()).Where(p=>p.TemporaryPath!=null).Select(p=>p.TemporaryPath!).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        await CleanupTemporaryFilesAsync(_root,protectedTemps,ct);
+        foreach(var root in roots) if(Directory.Exists(root)) await CleanupTemporaryFilesAsync(root,protectedTemps,ct);
     }
     private Task CleanupTemporaryFilesAsync(string directory,HashSet<string> protectedTemps,CancellationToken ct)
     {
@@ -326,14 +361,25 @@ public sealed class ArchiveEngine : IAsyncDisposable
             }
         },ct);
     }
-    public async ValueTask DisposeAsync()
+    private readonly object _disposeLock = new();
+    private Task? _disposeTask;
+    public ValueTask DisposeAsync() { lock(_disposeLock) return new ValueTask(_disposeTask ??= DisposeCoreAsync()); }
+    private async Task DisposeCoreAsync()
     {
-        _stop.Cancel(); foreach(var watcher in _watchers.Values) watcher.Dispose(); _watchers.Clear();
+        _stop.Cancel();
+        if(_periodic!=null) try { await _periodic; } catch(OperationCanceledException) {}
+        foreach(var watcher in _watchers.Values) watcher.Dispose(); _watchers.Clear();
         _queue.Writer.TryComplete();
-        foreach(var task in new[]{_worker,_periodic,_initialScan}.OfType<Task>()) try { await task; } catch(OperationCanceledException) {}
+        foreach(var task in new[]{_worker,_initialScan}.OfType<Task>()) try { await task; } catch(OperationCanceledException) {}
         await _copyGate.WaitAsync(); _copyGate.Release();
+        await _scanGate.WaitAsync(); _scanGate.Release();
         _stop.Dispose(); _copyGate.Dispose(); _scanGate.Dispose();
     }
 }
+
+
+
+
+
 
 

@@ -7,7 +7,7 @@ public static class PathPolicy
     {
         child = Normalize(child); parent = Normalize(parent);
         return child.Equals(parent, StringComparison.OrdinalIgnoreCase) ||
-            child.StartsWith(parent + System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            child.StartsWith(System.IO.Path.EndsInDirectorySeparator(parent) ? parent : parent + System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
     public static void RejectLinks(string path)
     {
@@ -23,6 +23,10 @@ public static class PathPolicy
     public static void Validate(string archiveRoot, IEnumerable<SourceFolder> sources)
     {
         RejectLinks(archiveRoot);
+        var enabled=sources.Where(s=>s.Enabled).ToArray();
+        for(int i=0;i<enabled.Length;i++) for(int j=i+1;j<enabled.Length;j++)
+            if(IsWithin(enabled[i].Path,enabled[j].Path) || IsWithin(enabled[j].Path,enabled[i].Path))
+                throw new ArgumentException("多个来源目录不能相同或互相包含；请只选择需要监控的最小范围。");
         foreach (var source in sources.Where(s => s.Enabled))
         {
             RejectLinks(source.Path);
@@ -71,3 +75,4 @@ public static class PathPolicy
         }
     }
 }
+

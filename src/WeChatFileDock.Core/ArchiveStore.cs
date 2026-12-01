@@ -13,12 +13,14 @@ public sealed class ArchiveStore
         Directory.CreateDirectory(Path.GetDirectoryName(DatabasePath)!);
         _connectionString = new SqliteConnectionStringBuilder { DataSource = DatabasePath, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = true }.ToString();
     }
-    private async Task<T> Run<T>(Func<SqliteConnection, Task<T>> operation)
+    // Microsoft.Data.Sqlite performs I/O synchronously even for its async methods.
+    // Keep the entire database operation off the WinUI dispatcher thread.
+    private Task<T> Run<T>(Func<SqliteConnection, Task<T>> operation) => Task.Run(async () =>
     {
         await _gate.WaitAsync();
         try { using var c = new SqliteConnection(_connectionString); await c.OpenAsync(); return await operation(c); }
         finally { _gate.Release(); }
-    }
+    });
     internal static SqliteCommand Command(SqliteConnection c, string sql, params (string, object?)[] values)
     {
         var cmd = c.CreateCommand(); cmd.CommandText = sql;
@@ -40,6 +42,7 @@ public sealed class ArchiveStore
             CREATE INDEX IF NOT EXISTS records_browse ON records(status,archived_ticks DESC);
             CREATE TABLE IF NOT EXISTS archive_roots(path TEXT PRIMARY KEY COLLATE NOCASE);
             CREATE TABLE IF NOT EXISTS baseline_sources(id TEXT NOT NULL,path TEXT NOT NULL COLLATE NOCASE,PRIMARY KEY(id,path));
+            CREATE TABLE IF NOT EXISTS first_seen(source_id TEXT NOT NULL,path TEXT NOT NULL COLLATE NOCASE,ticks INTEGER NOT NULL,PRIMARY KEY(source_id,path));
             """);
         await cmd.ExecuteNonQueryAsync(); return true;
     });
@@ -47,6 +50,16 @@ public sealed class ArchiveStore
     {
         using var cmd = Command(c, "INSERT OR IGNORE INTO archive_roots(path) VALUES($p)", ("$p", PathPolicy.Normalize(root)));
         await cmd.ExecuteNonQueryAsync(); return true;
+    });
+    internal Task<IReadOnlyList<string>> ArchiveRootsAsync() => Run<IReadOnlyList<string>>(async c =>
+    {
+        using var cmd=Command(c,"SELECT path FROM archive_roots"); using var r=await cmd.ExecuteReaderAsync();
+        var roots=new List<string>(); while(await r.ReadAsync()) roots.Add(r.GetString(0)); return roots;
+    });
+    internal Task<DateTimeOffset> RememberDiscoveryAsync(string sourceId,string path) => Run(async c =>
+    {
+        using var cmd=Command(c,"INSERT OR IGNORE INTO first_seen(source_id,path,ticks) VALUES($id,$p,$t); SELECT ticks FROM first_seen WHERE source_id=$id AND path=$p;",("$id",sourceId),("$p",path),("$t",DateTimeOffset.UtcNow.UtcTicks));
+        return new DateTimeOffset((long)(await cmd.ExecuteScalarAsync())!,TimeSpan.Zero);
     });
     internal Task<bool> HasBaselineAsync(SourceFolder source) => Run(async c =>
     {
@@ -131,12 +144,18 @@ public sealed class ArchiveStore
     });
     public Task<ArchiveStatistics> StatisticsAsync() => Run(async c =>
     {
-        using var cmd = Command(c,"""
-            SELECT (SELECT count(*) FROM records WHERE status='Archived'),
-                   (SELECT coalesce(sum(size),0) FROM (SELECT archive_path,max(size) AS size FROM records WHERE status='Archived' GROUP BY archive_path)),
-                   (SELECT count(*) FROM records WHERE status IN ('Failed','Missing')),
-                   (SELECT count(*) FROM records WHERE status='Ignored')
-            """); using var r=await cmd.ExecuteReaderAsync(); await r.ReadAsync(); return new ArchiveStatistics(r.GetInt64(0),r.GetInt64(1),r.GetInt64(2),r.GetInt64(3));
+        long count=0,bytes=0,failed=0,ignored=0;
+        using(var files=Command(c,"SELECT archive_path,max(size),count(*) FROM records WHERE status='Archived' GROUP BY archive_path"))
+        using(var r=await files.ExecuteReaderAsync())
+        {
+            while(await r.ReadAsync())
+                if(File.Exists(r.GetString(0))) { count+=r.GetInt64(2); bytes+=r.GetInt64(1); }
+                else failed+=r.GetInt64(2);
+        }
+        using(var states=Command(c,"SELECT status,count(*) FROM records WHERE status IN ('Failed','Missing','Ignored') GROUP BY status"))
+        using(var r=await states.ExecuteReaderAsync())
+            while(await r.ReadAsync()) { if(r.GetString(0)=="Ignored") ignored+=r.GetInt64(1); else failed+=r.GetInt64(1); }
+        return new ArchiveStatistics(count,bytes,failed,ignored);
     });
     public Task DeleteAsync(long id) => Run(async c =>
     {
@@ -149,7 +168,12 @@ public sealed class ArchiveStore
             if(!allowed) throw new IOException("副本路径不在已登记的归档目录中，已拒绝删除。");
             PathPolicy.RejectLinks(archivePath);
             using(var mark=Command(c,"UPDATE records SET status='Deleting' WHERE archive_path=$p",("$p",archivePath))) await mark.ExecuteNonQueryAsync();
-            if(File.Exists(archivePath)) File.Delete(archivePath);
+            try { if(File.Exists(archivePath)) File.Delete(archivePath); }
+            catch
+            {
+                using var revert=Command(c,"UPDATE records SET status='Archived' WHERE archive_path=$p AND status='Deleting'",("$p",archivePath));
+                await revert.ExecuteNonQueryAsync(); throw;
+            }
             using(var mark=Command(c,"UPDATE records SET status='Ignored',note='用户删除了归档副本。' WHERE archive_path=$p",("$p",archivePath))) await mark.ExecuteNonQueryAsync();
         }
         else { using var mark=Command(c,"UPDATE records SET status='Ignored' WHERE id=$id",("$id",id)); await mark.ExecuteNonQueryAsync(); }
@@ -163,5 +187,9 @@ public sealed class ArchiveStore
         (FileCategory)r.GetInt32(5),r.GetString(6),r.GetInt64(7),r.GetString(8),new DateTimeOffset(r.GetInt64(9),TimeSpan.Zero),
         new DateTimeOffset(r.GetInt64(10),TimeSpan.Zero),new DateTimeOffset(r.GetInt64(11),TimeSpan.Zero),r.GetString(12),r.IsDBNull(13)?null:r.GetString(13));
 }
+
+
+
+
 
 

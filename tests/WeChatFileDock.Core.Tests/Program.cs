@@ -1,0 +1,326 @@
+﻿using System.Diagnostics;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using WeChatFileDock.Core;
+
+if(args.Length>0 && args[0]=="--crash") { await CrashChild(args[1],args[2]); return; }
+var tests=new List<(string Name,Func<Task> Run)>
+{
+    ("copy persists after source deletion and restart",CopySurvivesSourceDeletion),
+    ("real signatures classify media and encrypted DAT stays unsupported",MediaClassification),
+    ("duplicate events and same-name different contents are safe",CollisionAndDedup),
+    ("source edits retain both archived versions",SourceVersions),
+    ("delete tombstone prevents resurrection; explicit reimport restores",DeleteAndReimport),
+    ("continuous writer and temporary lock are retried",ConcurrentWriter),
+    ("cancelled copying does not publish a partial file",Cancellation),
+    ("renamed download and moved directory are watched",WatcherRenameAndMove),
+    ("pause keeps archives readable and resume drains queue",PauseResume),
+    ("source failure does not stop later files",FailureIsolation),
+    ("archive path nesting and links are rejected",PathSafety),
+    ("bounded candidate discovery handles old/new layouts and accounts",Discovery),
+    ("filters pagination and statistics return correct records",QueryAndStatistics),
+    ("first-run opt-out does not skip offline new files on restart",BaselineRestart),
+    ("crash during copy cleans uncommitted staging",()=>CrashRecovery("copy")),
+    ("crash after durable journal recovers without source",()=>CrashRecovery("prepared")),
+    ("crash after rename commits index without duplicate",()=>CrashRecovery("renamed")),
+    ("failed final rename preserves recoverable staged data",RecoveryFailurePreservesTemp),
+    ("zero-length document and Unicode filenames round trip",UnicodeAndEmpty),
+    ("thumbnail and temporary files are excluded",ExcludedFiles),
+    ("shared physical copy deletion ignores all references",SharedCopyDeletion),
+    ("failed deletion preserves visible archived records",FailedDeletion),
+    ("pending journal recovers after archive location changes",OldRootRecovery),
+    ("active startup scan is cancellable without stopping monitor",CancelStartupScan),
+    ("cancelled opt-out baseline does not import unconfirmed old files",CancelBaseline),
+    ("unwritable destination failure retains earlier archives",DestinationFailure),
+    ("missing archived file is reported accurately",MissingArchive),
+    ("overlapping sources and drive-root ancestry are rejected",SourceOverlap),
+};
+int failures=0;
+foreach(var (name,run) in tests)
+{
+    try { await run(); Console.WriteLine("PASS " + name); }
+    catch(Exception ex) { failures++; Console.WriteLine("FAIL " + name + "\n" + ex); }
+}
+Console.WriteLine($"RESULT {tests.Count-failures}/{tests.Count} passed");
+Environment.ExitCode=failures==0?0:1;
+
+static void Check(bool condition,string message) { if(!condition) throw new Exception(message); }
+static async Task WaitUntil(Func<Task<bool>> predicate,string message,int milliseconds=12000)
+{
+    var sw=Stopwatch.StartNew(); while(sw.ElapsedMilliseconds<milliseconds) { if(await predicate()) return; await Task.Delay(50); }
+    throw new Exception("Timed out: " + message);
+}
+static async Task CopySurvivesSourceDeletion()
+{
+    await using var f=await Fixture.Create(); string file=await f.Write("方案 中文.txt","content survives");
+    var record=await f.Engine.ArchiveFileAsync(file,"account"); Check(record?.Status=="Archived","No complete copy");
+    File.Delete(file); Check(await File.ReadAllTextAsync(record!.ArchivePath)=="content survives","Source deletion affected archive");
+    var reopened=new ArchiveStore(f.Db); await reopened.InitializeAsync(); var rows=await reopened.QueryAsync();
+    Check(rows.Count==1 && rows[0].ArchivePath!=file && rows[0].ContentHash==await ArchiveEngine.HashAsync(rows[0].ArchivePath),"Index/hash not durable");
+}
+static async Task MediaClassification()
+{
+    await using var f=await Fixture.Create();
+    var signatures=new (string,byte[],FileCategory)[]
+    {
+        ("image.png",new byte[]{137,80,78,71,13,10,26,10,0,0,0,0},FileCategory.Image),
+        ("photo.dat",new byte[]{255,216,255,224,0,0,0,0},FileCategory.Image),
+        ("movie.mp4",new byte[]{0,0,0,24,102,116,121,112,105,115,111,109,0,0,0,0},FileCategory.Video),
+        ("paper.pdf",Encoding.ASCII.GetBytes("%PDF-1.7 test"),FileCategory.Document),
+        ("encrypted.dat",new byte[]{1,3,5,7,9,11},FileCategory.Other)
+    };
+    foreach(var (name,bytes,category) in signatures)
+    {
+        var path=Path.Combine(f.Source,name); await File.WriteAllBytesAsync(path,bytes);
+        var r=await f.Engine.ArchiveFileAsync(path,"account"); Check(r?.Category==category,"Wrong category " + name);
+        if(name=="encrypted.dat") Check(r!.ArchivePath.EndsWith(".dat") && r.Note!.Contains("未解码"),"Encrypted DAT advertised as image");
+        if(name=="photo.dat") Check(r!.OriginalName=="photo.dat" && r.ArchivePath.EndsWith(".dat.jpg"),"Detected DAT lost original name");
+    }
+    Check(FileClassifier.Classify(".jpg",new byte[]{1,2,3}).Category==FileCategory.Other,"Bad JPG blindly trusted");
+}
+static async Task CollisionAndDedup()
+{
+    await using var f=await Fixture.Create(); var a=await f.Write("first/report.txt","alpha"); var b=await f.Write("second/report.txt","beta");
+    var one=await f.Engine.ArchiveFileAsync(a,"account"); var two=await f.Engine.ArchiveFileAsync(b,"account");
+    for(int i=0;i<5;i++) await f.Engine.ArchiveFileAsync(a,"account");
+    Check(one!.ArchivePath!=two!.ArchivePath,"Collision overwrote copy");
+    Check(await File.ReadAllTextAsync(one.ArchivePath)=="alpha" && await File.ReadAllTextAsync(two.ArchivePath)=="beta","Collision content lost");
+    Check((await f.Store.StatisticsAsync()).Count==2,"Duplicate events create duplicate index");
+}
+static async Task SourceVersions()
+{
+    await using var f=await Fixture.Create(); var p=await f.Write("report.txt","version A"); var a=await f.Engine.ArchiveFileAsync(p,"account");
+    await File.WriteAllTextAsync(p,"version B longer"); var b=await f.Engine.ArchiveFileAsync(p,"account");
+    Check(a!.ArchivePath!=b!.ArchivePath && File.Exists(a.ArchivePath),"Prior revision overwritten");
+    Check((await f.Store.QueryAsync()).Count==2,"Both revisions not retained");
+}
+static async Task DeleteAndReimport()
+{
+    await using var f=await Fixture.Create(); var p=await f.Write("delete.txt","keep source"); var r=await f.Engine.ArchiveFileAsync(p,"account");
+    await f.Store.DeleteAsync(r!.Id); Check(File.Exists(p) && !File.Exists(r.ArchivePath),"Deletion touched source");
+    await f.Engine.ArchiveFileAsync(p,"account"); Check((await f.Store.QueryAsync()).Count==0,"Tombstone resurrected");
+    await f.Store.ReimportIgnoredAsync(); var restored=await f.Engine.ArchiveFileAsync(p,"account");
+    Check(restored?.Status=="Archived" && File.Exists(restored.ArchivePath),"Explicit reimport failed");
+}
+static async Task ConcurrentWriter()
+{
+    await using var f=await Fixture.Create(); var p=Path.Combine(f.Source,"writing.txt");
+    var writer=new FileStream(p,FileMode.Create,FileAccess.Write,FileShare.ReadWrite);
+    await writer.WriteAsync(Encoding.UTF8.GetBytes("first")); await writer.FlushAsync();
+    var task=f.Engine.ArchiveFileAsync(p,"account");
+    await Task.Delay(130); await writer.WriteAsync(Encoding.UTF8.GetBytes(" second")); await writer.FlushAsync();
+    Check((await f.Store.StatisticsAsync()).Count==0,"Published while writer held handle");
+    await Task.Delay(150); await writer.DisposeAsync();
+    var r=await task; Check(r?.Status=="Archived" && await File.ReadAllTextAsync(r.ArchivePath)=="first second","Writer retry failed");
+}
+static async Task Cancellation()
+{
+    await using var f=await Fixture.Create(); var p=await f.Write("cancel.txt",new string('x',1024*1024));
+    using var cancel=new CancellationTokenSource(15);
+    try { await f.Engine.ArchiveFileAsync(p,"account",cancel.Token); throw new Exception("Cancellation ignored"); } catch(OperationCanceledException) {}
+    Check((await f.Store.StatisticsAsync()).Count==0,"Cancelled job shown complete");
+    Check(!Directory.GetFiles(f.Archive,"*.partial",SearchOption.AllDirectories).Any(),"Cancelled unprepared temp leaked");
+}
+static async Task WatcherRenameAndMove()
+{
+    await using var f=await Fixture.Create(); await f.Engine.StartAsync();
+    var temp=await f.Write("received.part","finished"); await Task.Delay(150); File.Move(temp,Path.Combine(f.Source,"received.txt"));
+    var outside=Path.Combine(f.Root,"move-me"); Directory.CreateDirectory(outside); await File.WriteAllTextAsync(Path.Combine(outside,"inside.txt"),"moved");
+    Directory.Move(outside,Path.Combine(f.Source,"batch"));
+    await WaitUntil(async()=> (await f.Store.StatisticsAsync()).Count==2,"rename/directory move watcher");
+    Check((await f.Store.QueryAsync()).All(r=>r.Status=="Archived"),"Watcher produced nonfinal records");
+}
+static async Task PauseResume()
+{
+    await using var f=await Fixture.Create(); await f.Engine.StartAsync(); f.Engine.Pause(); var p=await f.Write("paused.txt","queued");
+    await Task.Delay(200); Check((await f.Store.StatisticsAsync()).Count==0,"Paused archive processed");
+    f.Engine.Resume(); await WaitUntil(async()=> (await f.Store.StatisticsAsync()).Count==1,"resume");
+}
+static async Task FailureIsolation()
+{
+    await using var f=await Fixture.Create(new ArchiveOptions {StabilityInterval=TimeSpan.FromMilliseconds(10),StableSamples=1,RetryCount=1});
+    await f.Engine.ArchiveFileAsync(Path.Combine(f.Source,"gone.txt"),"account");
+    var p=await f.Write("works.txt","good"); var r=await f.Engine.ArchiveFileAsync(p,"account");
+    Check(r?.Status=="Archived" && (await f.Store.StatisticsAsync()).FailedCount==1,"Failure stopped next file or was hidden");
+}
+static async Task PathSafety()
+{
+    await using var f=await Fixture.Create();
+    foreach(var root in new[]{f.Source,Path.Combine(f.Source,"archive"),f.Root})
+    { try { PathPolicy.Validate(root,f.Sources); throw new Exception("Overlap accepted"); } catch(ArgumentException) {} }
+    var link=Path.Combine(f.Root,"source-link");
+    var start=new ProcessStartInfo("cmd.exe") { UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true };
+    start.ArgumentList.Add("/c"); start.ArgumentList.Add("mklink"); start.ArgumentList.Add("/J"); start.ArgumentList.Add(link); start.ArgumentList.Add(f.Source);
+    using var child=Process.Start(start)!; await child.WaitForExitAsync();
+    Check(child.ExitCode==0,"Could not create junction fixture");
+    try { PathPolicy.Validate(f.Archive,new[]{new SourceFolder("link",link,"test")}); throw new Exception("Junction accepted"); } catch(IOException) {}
+    Directory.Delete(link); // delete the junction itself, never its target
+}
+static async Task Discovery()
+{
+    await using var f=await Fixture.Create(); string candidates=Path.Combine(f.Root,"candidates");
+    Directory.CreateDirectory(Path.Combine(candidates,"account-one","FileStorage","File"));
+    Directory.CreateDirectory(Path.Combine(candidates,"account-two","msg","attach"));
+    var found=await new DiscoveryService().DiscoverAsync(new[]{candidates}); var own=found.Where(s=>s.Path.StartsWith(candidates,StringComparison.OrdinalIgnoreCase)).ToArray();
+    Check(own.Length==2 && own.All(s=>!s.Enabled && s.Evidence.Contains("候选")),"Candidate rules or explicit confirmation missing");
+    Check(own.Select(s=>s.Id).Distinct().Count()==2,"Account IDs collided");
+}
+static async Task QueryAndStatistics()
+{
+    await using var f=await Fixture.Create();
+    foreach(var (n,t) in new[]{("gamma.txt","123"),("alpha.txt","1"),("beta.txt","12")}) { var p=await f.Write(n,t); await f.Engine.ArchiveFileAsync(p,"account"); }
+    var page=await f.Store.QueryAsync(new ArchiveQuery(Sort:"name",Offset:1,Limit:1)); Check(page.Count==1 && page[0].OriginalName=="beta.txt","Paging/sort wrong");
+    Check((await f.Store.QueryAsync(new ArchiveQuery(Search:"amm",Category:FileCategory.Document,SourceId:"account"))).Count==1,"Filters wrong");
+    Check((await f.Store.QueryAsync(new ArchiveQuery(Since:DateTimeOffset.UtcNow.AddDays(1)))).Count==0,"Time filter wrong");
+    var stats=await f.Store.StatisticsAsync(); Check(stats.Count==3 && stats.TotalBytes==6,"Statistics wrong");
+}
+static async Task BaselineRestart()
+{
+    await using var f=await Fixture.Create(); await f.Write("old.txt","old"); await f.Engine.StartAsync(false);
+    await Task.Delay(250); Check((await f.Store.StatisticsAsync()).Count==0,"Baseline imported old files");
+    await f.StopEngine(); await f.Write("while-offline.txt","new");
+    f.NewEngine(); await f.Engine.StartAsync(false);
+    await WaitUntil(async()=> (await f.Store.StatisticsAsync()).Count==1,"offline file after opt-out baseline");
+    Check((await f.Store.QueryAsync())[0].OriginalName=="while-offline.txt","Old file baseline not preserved");
+}
+static async Task CrashChild(string phase,string root)
+{
+    string archive=Path.Combine(root,"archive"),source=Path.Combine(root,"source"),db=Path.Combine(root,"index.db");
+    Directory.CreateDirectory(archive); Directory.CreateDirectory(source);
+    var store=new ArchiveStore(db); await store.InitializeAsync(); await store.RegisterArchiveRootAsync(archive);
+    string src=Path.Combine(source,"crash.txt"),temp=Path.Combine(archive,".wfd-test.partial"),dst=Path.Combine(archive,"crash.txt");
+    await File.WriteAllTextAsync(src,"recover this content");
+    if(phase=="copy") { await File.WriteAllTextAsync(temp,"incomplete"); Environment.Exit(71); return; }
+    File.Copy(src,temp); var record=new ArchiveRecord(0,"crash.txt",src,dst,"account",FileCategory.Document,".txt",new FileInfo(src).Length,await ArchiveEngine.HashAsync(src),DateTimeOffset.UtcNow,DateTimeOffset.UtcNow,File.GetLastWriteTimeUtc(src),"Pending",null);
+    await store.PrepareAsync(record,temp);
+    if(phase=="renamed") File.Move(temp,dst);
+    Environment.Exit(71); // abrupt subprocess exit intentionally bypasses engine disposal
+}
+static async Task CrashRecovery(string phase)
+{
+    await using var f=await Fixture.Create();
+    var psi=new ProcessStartInfo(Environment.ProcessPath!) {UseShellExecute=false,CreateNoWindow=true};
+    if(Path.GetFileNameWithoutExtension(Environment.ProcessPath!).Equals("dotnet",StringComparison.OrdinalIgnoreCase)) psi.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
+    psi.ArgumentList.Add("--crash"); psi.ArgumentList.Add(phase); psi.ArgumentList.Add(f.Root);
+    using var child=Process.Start(psi)!; await child.WaitForExitAsync(); Check(child.ExitCode==71,"Crash helper failed");
+    foreach(var source in Directory.GetFiles(f.Source)) File.Delete(source);
+    await f.Engine.RecoverAsync(); var rows=await f.Store.QueryAsync();
+    if(phase=="copy") Check(rows.Count==0 && !File.Exists(Path.Combine(f.Archive,".wfd-test.partial")),"Uncommitted partial leaked");
+    else { Check(rows.Count==1 && rows[0].Status=="Archived","Recovery index not committed"); Check(await File.ReadAllTextAsync(rows[0].ArchivePath)=="recover this content","Recovery lost bytes"); }
+}
+static async Task RecoveryFailurePreservesTemp()
+{
+    await using var f=await Fixture.Create(); string temp=Path.Combine(f.Archive,".wfd-preserve.partial"),dst=Path.Combine(f.Archive,"conflict");
+    await File.WriteAllTextAsync(temp,"durable pending"); Directory.CreateDirectory(dst);
+    var r=new ArchiveRecord(0,"file.txt",Path.Combine(f.Source,"gone.txt"),dst,"account",FileCategory.Document,".txt",new FileInfo(temp).Length,await ArchiveEngine.HashAsync(temp),DateTimeOffset.UtcNow,DateTimeOffset.UtcNow,DateTimeOffset.UtcNow,"Pending",null);
+    await f.Store.PrepareAsync(r,temp); await f.Engine.RecoverAsync(); Check(File.Exists(temp),"Recoverable staging deleted after transient commit failure");
+    Directory.Delete(dst); await f.Engine.RecoverAsync(); Check(File.Exists(dst) && (await f.Store.QueryAsync()).Any(x=>x.Status=="Archived"),"Retry did not recover preserved staging");
+}
+static async Task UnicodeAndEmpty()
+{
+    await using var f=await Fixture.Create(); var p=await f.Write("文档 空格 é.txt",""); var r=await f.Engine.ArchiveFileAsync(p,"account");
+    Check(r?.Status=="Archived" && new FileInfo(r.ArchivePath).Length==0 && r.OriginalName=="文档 空格 é.txt","Unicode/empty document corrupted");
+}
+static async Task ExcludedFiles()
+{
+    await using var f=await Fixture.Create();
+    foreach(var name in new[]{"file.tmp","file.part","Thumb/picture.jpg","preview_thumb.jpg","Cache/video.mp4"}) { var p=await f.Write(name,"cache"); await f.Engine.ArchiveFileAsync(p,"account"); }
+    Check((await f.Store.QueryAsync()).Count==0,"Temporary/thumbnail files archived as attachments");
+}
+
+static async Task SharedCopyDeletion()
+{
+    await using var f=await Fixture.Create(); var p=await f.Write("a/same.txt","same"); var q=await f.Write("b/same.txt","same");
+    var a=await f.Engine.ArchiveFileAsync(p,"account"); var b=await f.Engine.ArchiveFileAsync(q,"account");
+    Check(a!.ArchivePath==b!.ArchivePath,"Same target content not deduplicated");
+    await f.Store.DeleteAsync(a.Id); await f.Engine.ArchiveFileAsync(p,"account"); await f.Engine.ArchiveFileAsync(q,"account");
+    Check((await f.Store.StatisticsAsync()).IgnoredCount==2 && !File.Exists(a.ArchivePath),"Shared reference resurrected deleted copy");
+}
+static async Task FailedDeletion()
+{
+    await using var f=await Fixture.Create(); var p=await f.Write("locked-delete.txt","preserve"); var r=await f.Engine.ArchiveFileAsync(p,"account");
+    using(var locked=new FileStream(r!.ArchivePath,FileMode.Open,FileAccess.Read,FileShare.Read))
+    {
+        try { await f.Store.DeleteAsync(r.Id); throw new Exception("Locked file was deleted"); } catch(IOException) {}
+        Check((await f.Store.QueryAsync()).Single().Status=="Archived","Failed delete hid archive record");
+    }
+    await f.Store.DeleteAsync(r.Id); Check(!File.Exists(r.ArchivePath),"Delete retry failed");
+}
+static async Task OldRootRecovery()
+{
+    await using var f=await Fixture.Create(); var temp=Path.Combine(f.Archive,".wfd-old.partial"); var target=Path.Combine(f.Archive,"old.txt");
+    await File.WriteAllTextAsync(temp,"old root journal");
+    var r=new ArchiveRecord(0,"old.txt",Path.Combine(f.Source,"gone.txt"),target,"account",FileCategory.Document,".txt",new FileInfo(temp).Length,await ArchiveEngine.HashAsync(temp),DateTimeOffset.UtcNow,DateTimeOffset.UtcNow,DateTimeOffset.UtcNow,"Pending",null);
+    await f.Store.PrepareAsync(r,temp); var newRoot=Path.Combine(f.Root,"new-archive"); Directory.CreateDirectory(newRoot); await f.Store.RegisterArchiveRootAsync(newRoot);
+    await using var newEngine=new ArchiveEngine(f.Store,newRoot,f.Sources); await newEngine.RecoverAsync();
+    Check(File.Exists(target) && (await f.Store.QueryAsync()).Single().Status=="Archived","Old root journal abandoned");
+}
+static async Task CancelStartupScan()
+{
+    await using var f=await Fixture.Create(); for(int i=0;i<250;i++) await f.Write($"old-{i}.txt","old");
+    f.Engine.Pause(); bool cancelled=false;
+    f.Engine.ScanProgressChanged += (_,p)=>{ if(p.IsScanning && p.Discovered>=100 && !cancelled) {cancelled=true; f.Engine.CancelScan();} };
+    await f.Engine.StartAsync(); await WaitUntil(()=>Task.FromResult(cancelled && !f.Engine.CurrentScanProgress.IsScanning),"startup cancellation");
+    Check(f.Engine.IsRunning && f.Engine.PendingCount<250,"Cancellation stopped monitor or ignored scan");
+}
+static async Task CancelBaseline()
+{
+    await using var f=await Fixture.Create(); for(int i=0;i<150;i++) await f.Write($"old-{i}.txt","old");
+    f.Engine.ScanProgressChanged += (_,p)=>{ if(p.IsScanning && p.Discovered>=100) f.Engine.CancelScan(); };
+    await f.Engine.StartAsync(false);
+    Check(!f.Engine.IsRunning && !f.Engine.CurrentScanProgress.IsScanning && (await f.Store.StatisticsAsync()).Count==0,"Cancelled baseline accidentally imported old files");
+}
+static async Task DestinationFailure()
+{
+    await using var f=await Fixture.Create(new ArchiveOptions {StabilityInterval=TimeSpan.FromMilliseconds(5),StableSamples=1,RetryCount=1});
+    var good=await f.Write("good.txt","already archived"); var r=await f.Engine.ArchiveFileAsync(good,"account");
+    var blocked=Path.Combine(f.Archive,"account","Other"); await File.WriteAllTextAsync(blocked,"directory blocked by file");
+    var bad=await f.Write("unknown.bin","unknown"); await f.Engine.ArchiveFileAsync(bad,"account");
+    Check(File.Exists(r!.ArchivePath) && (await f.Store.StatisticsAsync()).FailedCount==1,"Target failure damaged archive or disappeared");
+    File.Delete(blocked); var recovered=await f.Engine.ArchiveFileAsync(bad,"account"); Check(recovered?.Status=="Archived","Destination retry did not recover");
+}
+static async Task MissingArchive()
+{
+    await using var f=await Fixture.Create(); var p=await f.Write("missing.txt","content"); var r=await f.Engine.ArchiveFileAsync(p,"account"); File.Delete(r!.ArchivePath);
+    Check((await f.Store.QueryAsync()).Single().Status=="Missing","Missing copy shown archived");
+    var s=await f.Store.StatisticsAsync(); Check(s.Count==0 && s.TotalBytes==0 && s.FailedCount==1,"Missing copy counted as stored bytes");
+}
+static async Task SourceOverlap()
+{
+    await using var f=await Fixture.Create();
+    Check(PathPolicy.IsWithin(f.Source,Path.GetPathRoot(f.Source)!),"Drive root ancestry boundary broken");
+    try { PathPolicy.Validate(f.Archive,new[]{new SourceFolder("a",f.Source,"test"),new SourceFolder("b",Path.Combine(f.Source,"nested"),"test")}); throw new Exception("Nested sources accepted"); } catch(ArgumentException) {}
+}
+
+sealed class Fixture : IAsyncDisposable
+{
+    public string Root {get;} = Path.Combine(Path.GetTempPath(),"WeChatFileDock-tests",Guid.NewGuid().ToString("N"));
+    public string Source=>Path.Combine(Root,"source"); public string Archive=>Path.Combine(Root,"archive"); public string Db=>Path.Combine(Root,"index.db");
+    public ArchiveStore Store {get;private set;}=null!; public ArchiveEngine Engine {get;private set;}=null!;
+    public IReadOnlyList<SourceFolder> Sources=>new[]{new SourceFolder("account",Source,"isolated test fixture")};
+    private bool _stopped;
+    private ArchiveOptions _options=new() { StabilityInterval=TimeSpan.FromMilliseconds(25),StableSamples=2,RetryCount=4,RescanInterval=TimeSpan.FromSeconds(2) };
+    public static async Task<Fixture> Create(ArchiveOptions? options=null)
+    {
+        var f=new Fixture(); if(options!=null) f._options=options;
+        Directory.CreateDirectory(f.Source); Directory.CreateDirectory(f.Archive);
+        f.Store=new ArchiveStore(f.Db); await f.Store.InitializeAsync(); await f.Store.RegisterArchiveRootAsync(f.Archive); f.NewEngine(); return f;
+    }
+    public void NewEngine() { Engine=new ArchiveEngine(Store,Archive,Sources,options:_options); _stopped=false; }
+    public async Task StopEngine() { if(!_stopped) { await Engine.DisposeAsync(); _stopped=true; } }
+    public async Task<string> Write(string relative,string text)
+    {
+        string path=Path.Combine(Source,relative.Replace('/',Path.DirectorySeparatorChar)); Directory.CreateDirectory(Path.GetDirectoryName(path)!); await File.WriteAllTextAsync(path,text); return path;
+    }
+    public async ValueTask DisposeAsync()
+    {
+        await StopEngine(); Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        string allowed=Path.GetFullPath(Path.Combine(Path.GetTempPath(),"WeChatFileDock-tests"));
+        if(!PathPolicy.IsWithin(Root,allowed) || Root==allowed) throw new Exception("Unsafe test cleanup path");
+        // Only this generated isolated fixture is removed. Real WeChat locations are never touched.
+        if(Directory.Exists(Root)) Directory.Delete(Root,true);
+    }
+}
+
+

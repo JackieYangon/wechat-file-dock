@@ -24,6 +24,7 @@ public static class FileClassifier
         if (ascii.Length >= 12 && ascii.Substring(4,4) == "ftyp")
         {
             if (ascii.Contains("heic") || ascii.Contains("heif") || ascii.Contains("avif")) return new(FileCategory.Other, null, "HEIF/AVIF 缓存未验证，暂不预览。");
+            if (ascii.Contains("M4A ") || ascii.Contains("M4B ")) return new(FileCategory.Audio, ".m4a");
             return new(FileCategory.Video, ".mp4");
         }
         if (Has(0x1A,0x45,0xDF,0xA3)) return new(FileCategory.Video, ext == ".webm" ? ".webm" : ".mkv");
@@ -41,4 +42,5 @@ public static class FileClassifier
         return new(FileCategory.Other, null, ext == ".dat" ? "未知或加密的微信缓存，未解码，不能当作可用原图。" : "未识别文件头，按其他文件保存。");
     }
 }
+
 
