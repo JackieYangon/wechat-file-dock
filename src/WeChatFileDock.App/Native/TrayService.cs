@@ -81,7 +81,7 @@ public sealed class TrayService : IDisposable
             {
                 var notification = (uint)((long)lParam & 0xffff);
                 if (notification is 0x400 or 0x401) _actions.ToggleDock(); // NIN_SELECT / NIN_KEYSELECT (version 4).
-                else if (notification == 0x7b) ShowMenu(); // WM_CONTEXTMENU.
+                else if (notification == 0x7b) ShowMenu(wParam); // WM_CONTEXTMENU.
                 return 0;
             }
             else if (message == 0x82) Dispose(); // WM_NCDESTROY.
@@ -94,7 +94,21 @@ public sealed class TrayService : IDisposable
         return DefSubclassProc(hwnd, message, wParam, lParam);
     }
 
-    private void ShowMenu()
+    internal (int X, int Y) GetMenuAnchor(nuint packedPosition)
+    {
+        // Version-4 notifications carry the icon/click anchor, including keyboard
+        // activation. Signed words also preserve coordinates on secondary monitors.
+        // https://learn.microsoft.com/windows/win32/api/shellapi/ns-shellapi-notifyicondataw
+        var x = unchecked((short)(packedPosition & 0xffff));
+        var y = unchecked((short)((packedPosition >> 16) & 0xffff));
+        if (x != -1 || y != -1) return (x, y);
+        var identifier = new NotifyIconIdentifier { Size = (uint)Marshal.SizeOf<NotifyIconIdentifier>(), Window = _hwnd, Id = _data.Id };
+        if (Shell_NotifyIconGetRect(ref identifier, out var bounds) == 0) return (bounds.Left, bounds.Bottom);
+        GetCursorPos(out var cursor);
+        return (cursor.X, cursor.Y);
+    }
+
+    private void ShowMenu(nuint packedPosition)
     {
         var menu = CreatePopupMenu();
         if (menu == 0) return;
@@ -109,7 +123,7 @@ public sealed class TrayService : IDisposable
             AppendMenuW(menu, 0, 6, "设置");
             AppendMenuW(menu, 0x800, 0, null);
             AppendMenuW(menu, 0, 7, "退出微信文件坞");
-            GetCursorPos(out var point);
+            var point = GetMenuAnchor(packedPosition);
             SetForegroundWindow(_hwnd);
             var selected = TrackPopupMenuEx(menu, 0x102, point.X, point.Y, _hwnd, 0);
             PostMessageW(_hwnd, 0, 0, 0);
@@ -179,10 +193,13 @@ public sealed class TrayService : IDisposable
         public nint BalloonIcon;
     }
     [StructLayout(LayoutKind.Sequential)] private struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] private struct Rectangle { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] private struct NotifyIconIdentifier { public uint Size; public nint Window; public uint Id; public Guid Guid; }
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate nint SubclassProc(nint hwnd, uint msg, nuint wParam, nint lParam, nuint subclassId, nuint data);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool Shell_NotifyIconW(uint message, ref NotifyIconData data);
+    [DllImport("shell32.dll")] private static extern int Shell_NotifyIconGetRect(ref NotifyIconIdentifier identifier, out Rectangle rectangle);
     [DllImport("comctl32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetWindowSubclass(nint hwnd, SubclassProc callback, nuint id, nuint data);
     [DllImport("comctl32.dll")] [return: MarshalAs(UnmanagedType.Bool)]

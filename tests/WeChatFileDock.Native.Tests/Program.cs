@@ -38,6 +38,10 @@ internal static class Program
                 Native.SendMessageW(window, 0x8000 + 93, 0, (nint)((1 << 16) | 0x400)); // NIN_SELECT.
                 Native.SendMessageW(window, 0x8000 + 93, 0, (nint)((1 << 16) | 0x401)); // NIN_KEYSELECT.
                 Require(toggles == 2, "Version-4 native click/keyboard callback routing");
+                var leftMonitor = unchecked((nuint)((850u << 16) | (ushort)-1800));
+                Require(tray.GetMenuAnchor(leftMonitor) == (-1800, 850), "Tray menu uses notification anchor on a monitor left of the primary display");
+                var upperMonitor = unchecked((nuint)(((uint)(ushort)-500 << 16) | 120u));
+                Require(tray.GetMenuAnchor(upperMonitor) == (120, -500), "Keyboard tray anchor preserves negative vertical coordinates");
                 tray.SetPaused(false);
 
                 if (shellAvailable)

@@ -9,14 +9,14 @@
 | 项目 | 状态与证据 |
 | --- | --- |
 | 归档自动测试 | 31/31 通过；覆盖失败后恢复、带完整暂存副本的恢复任务保留，以及单个异常候选不影响其他来源 |
-| Native 自动测试 | 11 项断言通过；包括中文/空格、多文件 Copy/StorageItems 数据包；控制台 Session 0 的托盘显示检查明确 SKIP |
+| Native 自动测试 | Session 0 的 13 项断言及 Session 1 的 14 项断言通过；包括中文/空格、多文件 Copy/StorageItems、托盘注册/定位/释放、负坐标菜单锚点。非交互会话的图标显示检查明确 SKIP |
 | WinUI 构建与 ZIP | Release x64 自包含发布成功；ZIP 527 条目，应用 PRI 与编译目录的 SHA256 相同，内嵌三个 XBF |
 | 原生运行依赖 | 扫描 281 个 DLL/EXE、1374 项普通及延迟导入，无外部 MSVCP/VCRUNTIME/CONCRT/VCOMP 导入 |
 | 真实交互会话启动 | 已通过；使用普通权限 InteractiveToken 在 Session 1 运行隔离自检，进程退出码为 0 |
 | 完整 ZIP 解压运行 | 已通过开发虚拟机上的解压启动；含中文和空格的解压路径同样通过。不是无 SDK 的干净机器验收 |
 | 视图与归档 | 悬浮窗、管理和设置视图成功创建；删除模拟来源后副本保留，文件列表加载归档 StorageFile，异步刷新保护验证通过 |
 | 实际运行模块来源 | CoreCLR、Microsoft.UI.Xaml 和 SQLite 原生模块均从本次应用目录加载 |
-| 托盘 | Session 1 的 Shell_NotifyIcon 注册成功；图标目视、点击菜单和 Explorer 重启恢复仍待验证 |
+| 托盘 | Session 1 的 Shell_NotifyIcon 注册、图标位置查询和释放后消失检查通过；图标目视、真实点击菜单和 Explorer 重启恢复仍待验证 |
 | 真实微信候选发现 | 该环境只读发现 3 个候选来源；不代表已验证当前账号身份、接收附件或其他微信版本 |
 | 材质效果与跨应用拖放 | 未验证；桌面控制工具在启动时遇到 runner pipe-in 超时，不能执行鼠标操作或取得截图 |
 | 干净 Windows 解压运行 | 未验证；仍需无开发 SDK 的独立机器验收 |
