@@ -162,17 +162,28 @@ internal static class FileEventRecheckRegression
         await File.WriteAllTextAsync(path, "changed--B");
         File.SetLastWriteTimeUtc(path, timestamp);
         await WaitAsync(() => Task.FromResult(events.Any(e => e == "Changed:report.txt")));
-        await Task.Delay(100);
+        await WaitAsync(() => Task.FromResult(HasReceivedReview(fixture.Engine,path)));
         fixture.Engine.CancelScan();
         await scan;
         Require(fixture.Engine.PendingCount == 4097, "Cancelled queue write did not release only its own pending entry.");
+        Require(HasReceivedReview(fixture.Engine,path),"Cancelling the blocked queue write discarded the received content review.");
         fixture.Engine.Resume();
         await WaitAsync(() => Task.FromResult(fixture.Engine.PendingCount == 0), seconds: 20);
-        Require((await fixture.Store.StatisticsAsync()).Count == 0, "Fixture did not leave the merged event waiting for recovery.");
+        // A healthy watcher remains alive across scans. A later notification from
+        // the same real write may replay B before the explicit fallback scan.
+        Require((await fixture.Store.StatisticsAsync()).Count <= 1, "Received event recovery duplicated the archived replacement.");
         await fixture.Engine.ScanAsync();
         await WaitAsync(async () => (await fixture.Store.StatisticsAsync()).Count == 1 && fixture.Engine.PendingCount == 0);
         var row = (await fixture.Store.QueryAsync()).Single();
         Require(await File.ReadAllTextAsync(row.ArchivePath) == "changed--B", "The forced rescan lost the specific post-baseline file change.");
+    }
+
+    private static bool HasReceivedReview(ArchiveEngine engine,string path)
+    {
+        const System.Reflection.BindingFlags flags=System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic;
+        var gate=typeof(ArchiveEngine).GetField("_queueLock",flags)!.GetValue(engine)!;
+        var events=(System.Collections.IDictionary)typeof(ArchiveEngine).GetField("_unverifiedEvents",flags)!.GetValue(engine)!;
+        lock(gate) return events.Contains(path);
     }
 
     public static async Task FailedReviewSurvivesRestart()

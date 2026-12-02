@@ -82,8 +82,14 @@ if(OperatingSystem.IsWindows())
     tests.Insert(0,("WAL opens with a mapped SHM file and retains original table data",SqliteShmRegression.Run));
     tests.Add(("device path aliases cannot bypass directory overlap validation",DevicePathValidationRegression.LocalAliases));
     tests.Add(("device namespace grammar preserves ordinary identity and UNC boundaries",DevicePathValidationRegression.NamespaceGrammar));
+    tests.Add(("root recreation rebinds live watchers without periodic scanning",RootWatcherRebindRegression.RootRecreationUsesEvents));
+    tests.Add(("an actual scan refreshes bindings after parent replacement",RootWatcherRebindRegression.ParentReplacementRefreshesOnActualScan));
+    tests.Add(("provisional watcher events preserve same-signature content before publication",RootWatcherRebindRegression.ProvisionalWatcherPreservesContentReview));
+    tests.Add(("healthy watcher retirement retains already dispatched same-signature changes",RootWatcherRebindRegression.HealthyRetirementKeepsDispatchedEvents));
+    tests.Add(("healthy parent retirement retains already dispatched root changes",RootWatcherRebindRegression.HealthyParentRetirementKeepsRootEvents));
+    tests.Add(("healthy scan retains native notifications awaiting dispatch",RootWatcherRebindRegression.HealthyScanPreservesUndispatchedNativeEvents));
 }
-else Console.WriteLine("SKIP mapped SHM and device-path regressions: Windows required (not counted as passed).");
+else Console.WriteLine("SKIP mapped SHM, device-path and root-watcher regressions: Windows required (not counted as passed).");
 int failures=0;
 foreach(var (name,run) in tests)
 {

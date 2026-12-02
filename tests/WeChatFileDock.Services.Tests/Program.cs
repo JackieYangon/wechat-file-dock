@@ -278,7 +278,15 @@ internal static class Program
         var settings = CreateSettings(root, "status");
         var offline = Path.Combine(root, "offline-source");
         settings.Sources.Add(new SourceFolder("offline", offline, "Isolated missing source"));
+        var initialScanStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        services.Changed += (_, _) =>
+        {
+            if (services.Engine?.CurrentScanProgress.IsScanning == true) initialScanStarted.TrySetResult(true);
+        };
         await services.ApplyAsync(settings);
+        // Startup schedules the first scan. Observe its start before waiting for
+        // completion; an idle snapshot may precede the queued scan entirely.
+        await initialScanStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var wait = Stopwatch.StartNew();
         while (services.Engine!.CurrentScanProgress.IsScanning && wait.Elapsed < TimeSpan.FromSeconds(5)) await Task.Delay(10);
         Require(!services.Engine.CurrentScanProgress.IsScanning, "Initial status scan did not finish.");

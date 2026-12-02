@@ -166,7 +166,12 @@ internal static class ReviewHandoffRegression
         return engine.UnpersistedReviewState ?? throw new Exception("A real journal-save failure exposed no handoff state.");
     }
 
-    private static bool Idle(ArchiveEngine engine) => engine.PendingCount == 0 && !engine.CurrentScanProgress.IsScanning;
+    private static bool Idle(ArchiveEngine engine)
+    {
+        const System.Reflection.BindingFlags flags=System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic;
+        var initial=(Task?)typeof(ArchiveEngine).GetField("_initialScan",flags)!.GetValue(engine);
+        return initial?.IsCompleted==true && engine.PendingCount==0 && !engine.CurrentScanProgress.IsScanning;
+    }
     private static void Reject(Action action, string message)
     {
         try { action(); }

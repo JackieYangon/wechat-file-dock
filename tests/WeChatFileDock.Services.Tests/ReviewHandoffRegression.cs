@@ -22,6 +22,7 @@ internal static class ReviewHandoffRegression
             Sources=[new SourceFolder("cleanup",source,"isolated successful cleanup fixture")],
             Categories=[FileCategory.Document],Transparency=55
         });
+        await AwaitInitialScanAsync(services.Engine!);
         await WaitAsync(()=>Task.FromResult(!services.Engine!.CurrentScanProgress.IsScanning && services.Engine.PendingCount==0));
         services.TogglePause();
         await File.WriteAllTextAsync(first,"changed--B"); File.SetLastWriteTimeUtc(first,timestamp);
@@ -83,6 +84,7 @@ internal static class ReviewHandoffRegression
         Console.WriteLine("HANDOFF_CLEANUP journalBeforeExit=2 journalAfterExit=2");
 
         await using var restarted=new AppServices(); await restarted.InitializeAsync();
+        await AwaitInitialScanAsync(restarted.Engine!);
         await WaitAsync(()=>Task.FromResult(!restarted.Engine!.CurrentScanProgress.IsScanning && restarted.Engine.PendingCount==0),20);
         var rows=await restarted.Store.QueryAsync();
         Require(rows.Count==2 && rows.All(row=>row.Status=="Archived") && rows.All(row=>row.OriginalName!="untouched.txt"),
@@ -97,6 +99,16 @@ internal static class ReviewHandoffRegression
             using var reader=await query.ExecuteReaderAsync(); var result=new List<string>();
             while(await reader.ReadAsync()) result.Add(reader.GetString(0)); return result;
         }
+    }
+
+    private static async Task AwaitInitialScanAsync(ArchiveEngine engine)
+    {
+        // A scheduled scan can still have IsScanning=false and PendingCount=0.
+        // Await the actual startup scan read-only before asserting idle/replay state.
+        const System.Reflection.BindingFlags flags=System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic;
+        var initial=(Task?)typeof(ArchiveEngine).GetField("_initialScan",flags)!.GetValue(engine);
+        Require(initial is not null,"The started engine did not schedule its initial scan.");
+        await initial!.WaitAsync(TimeSpan.FromSeconds(20));
     }
 
     private static void WaitForAcceptedEvent(ArchiveEngine engine,string path)
@@ -129,6 +141,7 @@ internal static class ReviewHandoffRegression
             Sources=[new SourceFolder("handoff",source,"isolated journal handoff fixture")],
             Categories=[FileCategory.Document],Transparency=55
         });
+        await AwaitInitialScanAsync(services.Engine!);
         await WaitAsync(()=>Task.FromResult(!services.Engine!.CurrentScanProgress.IsScanning && services.Engine.PendingCount==0));
         Require((await services.Store.QueryAsync()).Count==0,"The fixture did not establish its opt-out baseline.");
         services.TogglePause();
@@ -184,6 +197,7 @@ internal static class ReviewHandoffRegression
 
         await using var restarted=new AppServices();
         await restarted.InitializeAsync();
+        await AwaitInitialScanAsync(restarted.Engine!);
         await WaitAsync(()=>Task.FromResult(!restarted.Engine!.CurrentScanProgress.IsScanning && restarted.Engine.PendingCount==0),20);
         var retained=await restarted.Store.QueryAsync();
         Require(retained.Count==1 && retained[0].ContentHash==rows[0].ContentHash,"Normal restart duplicated replay or lost the reviewed content.");

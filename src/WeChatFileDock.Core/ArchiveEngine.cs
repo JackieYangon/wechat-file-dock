@@ -33,7 +33,23 @@ public sealed class ArchiveEngine : IAsyncDisposable
     private readonly SemaphoreSlim _copyGate = new(1,1);
     private readonly SemaphoreSlim _scanGate = new(1,1);
     private readonly CancellationTokenSource _stop = new();
-    private readonly Dictionary<string, FileSystemWatcher> _watchers = new(StringComparer.OrdinalIgnoreCase);
+    private sealed class WatcherLease(FileSystemWatcher watcher,string sourceRoot,long rootGeneration,DirectoryIdentity? identity)
+    {
+        public FileSystemWatcher Watcher { get; }=watcher;
+        public string SourceRoot { get; }=sourceRoot;
+        public long RootGeneration { get; }=rootGeneration;
+        public DirectoryIdentity? Identity { get; }=identity;
+        public volatile bool Active=true;
+    }
+    private readonly Dictionary<string,WatcherLease> _watchers=new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string,WatcherLease> _parentWatchers=new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string,long> _rootWatchGenerations=new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _pendingRootRefreshes=new(StringComparer.OrdinalIgnoreCase);
+    private Task? _rootRefreshTask;
+    private bool _watchersReady;
+    // Instance-only internal synchronization point for a real-event publication
+    // regression. Production leaves it null; it never runs under _queueLock.
+    internal Action<FileSystemWatcher,FileSystemWatcher?,FileSystemWatcher?>? BeforeChildWatcherPublication { get; set; }
     private Task? _worker, _periodic, _initialScan;
     private readonly object _scanStateLock = new();
     private CancellationTokenSource? _activeScan;
@@ -133,11 +149,21 @@ public sealed class ArchiveEngine : IAsyncDisposable
                 _scanGate.Release();
             }
         }
-        await EnsureReadyWatchersAsync(_stop.Token);
-        _started=true;
-        _worker=Task.Run(WorkerAsync);
-        _initialScan=ScanAsync(_stop.Token);
-        _periodic=Task.Run(PeriodicAsync);
+        await _scanGate.WaitAsync(_stop.Token);
+        try
+        {
+            await EnsureReadyWatchersAsync(_stop.Token,refresh:true);
+            lock(_queueLock)
+            {
+                if(!_acceptEvents) throw new OperationCanceledException("Engine stopped during watcher startup.");
+                _started=true; _watchersReady=true;
+                _worker=Task.Run(WorkerAsync);
+                _initialScan=Task.Run(()=>ScanCoreAsync(_stop.Token,waitForGate:true));
+                _periodic=Task.Run(PeriodicAsync);
+                StartRootRefreshLocked();
+            }
+        }
+        finally { _scanGate.Release(); }
         Report(_sources.Count==0 ? "尚未选择来源目录；已归档文件仍可浏览。" : "正在监控；文件写入稳定后自动归档。");
     }
     public void Pause() { _paused=true; Report("已暂停归档；已有文件仍可使用。正在提交的副本会安全完成。"); }
@@ -182,11 +208,14 @@ public sealed class ArchiveEngine : IAsyncDisposable
         await _store.CompleteBaselineAsync(source);
         return true;
     }
-    public async Task ScanAsync(CancellationToken token = default)
+    public Task ScanAsync(CancellationToken token = default) => ScanCoreAsync(token,waitForGate:false);
+    private async Task ScanCoreAsync(CancellationToken token,bool waitForGate)
     {
         using var linked=CancellationTokenSource.CreateLinkedTokenSource(token,_stop.Token);
         var ct=linked.Token;
-        if(!await _scanGate.WaitAsync(0,ct)) { Report("已有扫描正在进行。"); return; }
+        if(waitForGate) await _scanGate.WaitAsync(ct);
+        else if(!await _scanGate.WaitAsync(0,ct)) { Report("已有扫描正在进行。"); return; }
+        lock(_queueLock) _pendingRootRefreshes.Clear();
         lock(_scanStateLock) _activeScan=linked;
         int count=0,unavailable=0,accessFailures=0,baselinePending=0;
         try
@@ -195,7 +224,9 @@ public sealed class ArchiveEngine : IAsyncDisposable
             await Task.Run(async () =>
             {
                 // Ready sources keep receiving events even if scanning another source is cancelled.
-                await EnsureReadyWatchersAsync(ct);
+                // Rebind even when the user cancels traversal. Only engine shutdown
+                // cancels this short monitoring-health step; scanning still uses ct.
+                await EnsureReadyWatchersAsync(_stop.Token,refresh:true);
                 foreach(var source in _sources)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -221,7 +252,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
                     if(complete && Directory.Exists(source.Path) && forceVersion>0)
                         lock(_queueLock) if(_forcedRescans.GetValueOrDefault(owner)==forceVersion) _forcedRescans.Remove(owner);
                 }
-            },ct);
+            },_stop.Token);
             UpdateSourceWarning(unavailable,accessFailures,baselinePending,true);
             Report(SourceWarning.Length==0 ? $"扫描完成：发现 {count} 个文件，等待归档 {PendingCount} 个。"
                 : $"扫描部分完成：发现 {count} 个文件，等待归档 {PendingCount} 个。{SourceWarning}。");
@@ -298,21 +329,25 @@ public sealed class ArchiveEngine : IAsyncDisposable
         var unresolved=RememberReview(path,review);
         work.Review|=unresolved.Review; work.EventVersion=Math.Max(work.EventVersion,unresolved.Version);
     }
-    private void EnqueueEvent(string path,string sourceId,WatcherChangeTypes change)
+    private void EnqueueEvent(string path,string sourceId,WatcherChangeTypes change,WatcherLease lease)
     {
         bool directory=Directory.Exists(path);
         // A directory's LastWrite notification is not evidence that every child
         // changed. Arrival events may recheck content, but never import baselines.
         var review=directory ? (change==WatcherChangeTypes.Changed ? ContentReview.None : ContentReview.Content)
             : ContentReview.Content|ContentReview.ChangedSinceBaseline;
-        Enqueue(path,sourceId,directory,review,observedEvent:true);
+        Enqueue(path,sourceId,directory,review,observedEvent:true,lease:lease);
     }
-    private void Enqueue(string path,string sourceId,bool? isDirectory=null,ContentReview review=ContentReview.None,bool observedEvent=false)
+    private void Enqueue(string path,string sourceId,bool? isDirectory=null,ContentReview review=ContentReview.None,bool observedEvent=false,WatcherLease? lease=null)
     {
         if(PathPolicy.IsTemporaryOrThumbnail(path,isDirectory ?? Directory.Exists(path))) return;
         lock(_queueLock)
         {
-            if(observedEvent && !_acceptEvents) return;
+            // Healthy retirement stops native listening, but an already dispatched
+            // callback can arrive later. Keep its review while the root generation
+            // still matches; actual root changes and shutdown reject every old lease.
+            if(observedEvent && (!_acceptEvents || lease is null ||
+                lease.RootGeneration!=_rootWatchGenerations.GetValueOrDefault(lease.SourceRoot))) return;
             if(_pending.TryGetValue(path,out var existing)) { MergePending(existing,path,review); return; }
             var work=NewPending(path,review); _pending[path]=work;
             if(!_queue.Writer.TryWrite((path,sourceId)))
@@ -342,35 +377,213 @@ public sealed class ArchiveEngine : IAsyncDisposable
             throw;
         }
     }
-    private async Task EnsureReadyWatchersAsync(CancellationToken ct)
+    // All watcher creation/replacement runs under _scanGate. Event acceptance,
+    // generations and task ownership share _queueLock with review bookkeeping.
+    private async Task EnsureReadyWatchersAsync(CancellationToken ct,bool refresh=false)
     {
         foreach(var source in _sources)
         {
             ct.ThrowIfCancellationRequested();
-            if(_importExisting || await _store.HasBaselineAsync(source)) EnsureWatcher(source);
+            if(refresh) RefreshParentWatcher(source);
+            if(_importExisting || await _store.HasBaselineAsync(source)) EnsureWatcher(source,refresh);
         }
     }
-    private void EnsureWatcher(SourceFolder source)
+    private void EnsureWatcher(SourceFolder source,bool refresh=false)
     {
-        if(_watchers.TryGetValue(source.Path,out var existing))
+        WatcherLease? existing;
+        long generation;
+        lock(_queueLock)
         {
-            if(Directory.Exists(source.Path) && existing.EnableRaisingEvents) return;
-            existing.Dispose(); _watchers.Remove(source.Path);
+            if(!_acceptEvents) return;
+            _watchers.TryGetValue(source.Path,out existing);
+            generation=_rootWatchGenerations.GetValueOrDefault(source.Path);
         }
-        if(!Directory.Exists(source.Path)) return;
+        if(!Directory.Exists(source.Path)) { RemoveWatcher(_watchers,source.Path,invalidateRoot:true); return; }
+        WatcherLease? candidate=null;
         try
         {
             PathPolicy.RejectLinks(source.Path);
-            var watcher=new FileSystemWatcher(source.Path) { IncludeSubdirectories=true, NotifyFilter=NotifyFilters.FileName|NotifyFilters.DirectoryName|NotifyFilters.Size|NotifyFilters.LastWrite, InternalBufferSize=32*1024 };
-            watcher.Created += (_,e)=>EnqueueEvent(e.FullPath,source.Id,WatcherChangeTypes.Created);
-            watcher.Changed += (_,e)=>EnqueueEvent(e.FullPath,source.Id,WatcherChangeTypes.Changed);
-            watcher.Renamed += (_,e)=>EnqueueEvent(e.FullPath,source.Id,WatcherChangeTypes.Renamed);
-            watcher.Error += (_,e)=> {
-                lock(_queueLock) { if(!_acceptEvents) return; RequireContentRescan(Owner(source)); }
-                _log.Write("文件监听丢失事件；补扫将恢复",e.GetException()); try { watcher.EnableRaisingEvents=false; } catch(ObjectDisposedException) {} Report("监听中断；将自动重连并补扫。"); };
-            watcher.EnableRaisingEvents=true; _watchers[source.Path]=watcher;
+            DirectoryIdentity? identity=DirectoryIdentity.TryRead(source.Path,out var before) ? before : null;
+            if(existing is not null && existing.Active && existing.RootGeneration==generation && existing.Watcher.EnableRaisingEvents &&
+                (!refresh || (identity is not null && identity==existing.Identity))) return;
+            lock(_queueLock)
+            {
+                if(!_acceptEvents) return;
+                if(existing is not null)
+                {
+                    // Native notifications queued before a replacement starts can be
+                    // discarded by Dispose. Never retire a healthy known identity;
+                    // unavoidable replacement carries a conservative content review.
+                    _forcedRescans[Owner(source)]=++_eventVersion;
+                    if(identity is not null && existing.Identity is not null && identity!=existing.Identity)
+                        _rootWatchGenerations[source.Path]=_rootWatchGenerations.GetValueOrDefault(source.Path)+1;
+                }
+                generation=_rootWatchGenerations.GetValueOrDefault(source.Path);
+            }
+            var watcher=new FileSystemWatcher(source.Path) { IncludeSubdirectories=true,NotifyFilter=NotifyFilters.FileName|NotifyFilters.DirectoryName|NotifyFilters.Size|NotifyFilters.LastWrite,InternalBufferSize=32*1024 };
+            candidate=new WatcherLease(watcher,source.Path,generation,identity);
+            var lease=candidate;
+            watcher.Created+=(_,e)=>EnqueueEvent(e.FullPath,source.Id,WatcherChangeTypes.Created,lease);
+            watcher.Changed+=(_,e)=>EnqueueEvent(e.FullPath,source.Id,WatcherChangeTypes.Changed,lease);
+            watcher.Renamed+=(_,e)=>EnqueueEvent(e.FullPath,source.Id,WatcherChangeTypes.Renamed,lease);
+            watcher.Error+=(_,e)=>RequestRootRefresh(source,lease,isParent:false,error:e.GetException());
+            // Provisional callbacks already carry this root's current generation.
+            // Publishing is NOT the start of acceptance: a same-signature event
+            // between Enable and publication must retain its content review.
+            watcher.EnableRaisingEvents=true;
+            if(identity is not null && (!DirectoryIdentity.TryRead(source.Path,out var after) || after!=identity.Value))
+            {
+                RequestRootRefresh(source,lease,isParent:false);
+                return;
+            }
+            if(BeforeChildWatcherPublication is { } observer)
+            {
+                FileSystemWatcher? parent;
+                lock(_queueLock) parent=_parentWatchers.GetValueOrDefault(source.Path)?.Watcher;
+                observer(watcher,existing?.Watcher,parent);
+            }
+            PublishWatcher(_watchers,source.Path,lease,isParent:false);
+            candidate=null;
         }
-        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException) { _log.Write("无法监听目录",ex); Report("来源目录暂不可监控，请检查权限或重新选择。"); }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException)
+        { _log.Write("无法监听目录",ex); Report("来源目录暂不可监控，请检查权限或重新选择。"); }
+        finally { if(candidate is not null) RetireWatcher(candidate); }
+    }
+    private void RefreshParentWatcher(SourceFolder source)
+    {
+        lock(_queueLock) if(!_acceptEvents) return;
+        string? parent=Path.GetDirectoryName(source.Path);
+        if(parent is null || !Directory.Exists(parent)) { RemoveWatcher(_parentWatchers,source.Path); return; }
+        WatcherLease? candidate=null;
+        try
+        {
+            PathPolicy.RejectLinks(parent);
+            DirectoryIdentity? identity=DirectoryIdentity.TryRead(parent,out var before) ? before : null;
+            WatcherLease? existing;
+            lock(_queueLock) _parentWatchers.TryGetValue(source.Path,out existing);
+            if(existing is not null && existing.Active && existing.Watcher.EnableRaisingEvents && identity is not null && identity==existing.Identity) return;
+            if(existing is not null)
+            {
+                lock(_queueLock)
+                {
+                    if(!_acceptEvents) return;
+                    _forcedRescans[Owner(source)]=++_eventVersion;
+                    if(identity is not null && existing.Identity is not null && identity!=existing.Identity)
+                        _rootWatchGenerations[source.Path]=_rootWatchGenerations.GetValueOrDefault(source.Path)+1;
+                }
+            }
+            string leaf=Path.GetFileName(source.Path);
+            var watcher=new FileSystemWatcher(parent) { IncludeSubdirectories=false,NotifyFilter=NotifyFilters.DirectoryName };
+            candidate=new WatcherLease(watcher,source.Path,0,identity);
+            var lease=candidate;
+            bool Matches(string? name)=>string.Equals(name,leaf,StringComparison.OrdinalIgnoreCase);
+            watcher.Created+=(_,e)=> { if(Matches(e.Name)) RequestRootRefresh(source,lease,isParent:true); };
+            watcher.Deleted+=(_,e)=> { if(Matches(e.Name)) RequestRootRefresh(source,lease,isParent:true); };
+            watcher.Renamed+=(_,e)=> { if(Matches(e.Name) || Matches(e.OldName)) RequestRootRefresh(source,lease,isParent:true); };
+            watcher.Error+=(_,e)=>RequestRootRefresh(source,lease,isParent:true,error:e.GetException());
+            watcher.EnableRaisingEvents=true;
+            if(identity is not null && (!DirectoryIdentity.TryRead(parent,out var after) || after!=identity.Value))
+            {
+                RequestRootRefresh(source,lease,isParent:true);
+                return;
+            }
+            PublishWatcher(_parentWatchers,source.Path,lease,isParent:true);
+            candidate=null;
+        }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException)
+        { _log.Write("无法监听来源目录的重建事件",ex); Report("来源目录变化暂无法监听；下次补扫会重新连接。"); }
+        finally { if(candidate is not null) RetireWatcher(candidate); }
+    }
+    private void PublishWatcher(Dictionary<string,WatcherLease> table,string root,WatcherLease replacement,bool isParent)
+    {
+        WatcherLease? retired=null;
+        lock(_queueLock)
+        {
+            if(!_acceptEvents || (!isParent && replacement.RootGeneration!=_rootWatchGenerations.GetValueOrDefault(root)))
+            { replacement.Active=false; retired=replacement; }
+            else
+            {
+                table.TryGetValue(root,out retired);
+                table[root]=replacement;
+                if(retired is not null) retired.Active=false;
+            }
+        }
+        retired?.Watcher.Dispose();
+    }
+    private void RetireWatcher(WatcherLease lease)
+    {
+        lock(_queueLock) lease.Active=false;
+        lease.Watcher.Dispose();
+    }
+    private void RemoveWatcher(Dictionary<string,WatcherLease> table,string root,bool invalidateRoot=false)
+    {
+        WatcherLease? lease;
+        lock(_queueLock)
+        {
+            if(!table.Remove(root,out lease)) return;
+            lease.Active=false;
+            if(invalidateRoot) _rootWatchGenerations[root]=_rootWatchGenerations.GetValueOrDefault(root)+1;
+        }
+        lease.Watcher.Dispose();
+    }
+    private void DisposeWatchers()
+    {
+        WatcherLease[] leases;
+        lock(_queueLock)
+        {
+            leases=_watchers.Values.Concat(_parentWatchers.Values).ToArray();
+            foreach(var lease in leases) lease.Active=false;
+            _watchers.Clear(); _parentWatchers.Clear();
+        }
+        foreach(var lease in leases) lease.Watcher.Dispose();
+    }
+    private void RequestRootRefresh(SourceFolder source,WatcherLease origin,bool isParent,Exception? error=null)
+    {
+        lock(_queueLock)
+        {
+            // A retired parent can still deliver an already dispatched root-name
+            // event. Retain its conservative content review; obsolete Error
+            // callbacks must not disable replacements or create a repair loop.
+            if(!_acceptEvents || (error is not null && !origin.Active) ||
+                (!isParent && (!origin.Active || origin.RootGeneration!=_rootWatchGenerations.GetValueOrDefault(source.Path)))) return;
+            if(error is not null) origin.Active=false;
+            // Only observed root changes/errors advance this generation. A
+            // routine healthy refresh leaves old and provisional streams valid.
+            _rootWatchGenerations[source.Path]=_rootWatchGenerations.GetValueOrDefault(source.Path)+1;
+            _pendingRootRefreshes.Add(source.Path);
+            _forcedRescans[Owner(source)]=++_eventVersion;
+            StartRootRefreshLocked();
+        }
+        if(error is not null) _log.Write("来源监听中断；已请求重新绑定并补扫",error);
+    }
+    private void StartRootRefreshLocked()
+    {
+        if(!_acceptEvents || !_watchersReady || _pendingRootRefreshes.Count==0 || _rootRefreshTask is not null) return;
+        _rootRefreshTask=Task.Run(RefreshRootsAsync);
+    }
+    private async Task RefreshRootsAsync()
+    {
+        bool failed=false;
+        try
+        {
+            while(true)
+            {
+                lock(_queueLock) if(!_acceptEvents || _pendingRootRefreshes.Count==0) return;
+                await ScanCoreAsync(_stop.Token,waitForGate:true);
+            }
+        }
+        catch(OperationCanceledException) when(_stop.IsCancellationRequested) { }
+        catch(Exception ex) { failed=true; _log.Write("来源监听重新绑定未完成，将在下次目录事件或补扫重试",ex); }
+        finally
+        {
+            lock(_queueLock)
+            {
+                _rootRefreshTask=null;
+                // Covers a request arriving after the loop saw an empty set.
+                // A persistent failure must not create a tight retry loop.
+                if(!failed) StartRootRefreshLocked();
+            }
+        }
     }
     private async Task PeriodicAsync()
     {
@@ -617,16 +830,24 @@ public sealed class ArchiveEngine : IAsyncDisposable
     public ValueTask DisposeAsync() { lock(_disposeLock) return new ValueTask(_disposeTask ??= DisposeCoreAsync()); }
     private async Task DisposeCoreAsync()
     {
-        lock(_queueLock) { _acceptEvents=false; _reviewAcceptanceClosed=true; }
+        Task? rootRefresh;
+        lock(_queueLock)
+        {
+            _acceptEvents=false; _reviewAcceptanceClosed=true; _watchersReady=false;
+            foreach(var lease in _watchers.Values.Concat(_parentWatchers.Values)) lease.Active=false;
+            rootRefresh=_rootRefreshTask;
+        }
         _stop.Cancel();
         try
         {
+            // Never hold _scanGate while awaiting the repair task that needs it.
+            if(rootRefresh!=null) try { await rootRefresh; } catch(OperationCanceledException) {}
             if(_periodic!=null) try { await _periodic; } catch(OperationCanceledException) {}
             _queue.Writer.TryComplete();
             foreach(var task in new[]{_worker,_initialScan}.OfType<Task>()) try { await task; } catch(OperationCanceledException) {}
             await _copyGate.WaitAsync(); _copyGate.Release();
             await _scanGate.WaitAsync(); _scanGate.Release();
-            foreach(var watcher in _watchers.Values) watcher.Dispose(); _watchers.Clear();
+            DisposeWatchers();
             lock(_queueLock)
             {
                 if(_loadedReviewOwners is not null)
@@ -658,7 +879,7 @@ public sealed class ArchiveEngine : IAsyncDisposable
         }
         finally
         {
-            foreach(var watcher in _watchers.Values) watcher.Dispose(); _watchers.Clear();
+            DisposeWatchers();
             _stop.Dispose(); _copyGate.Dispose(); _scanGate.Dispose();
         }
     }
