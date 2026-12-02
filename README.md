@@ -7,7 +7,7 @@
 <p align="center"><b>收到的文件，留在手边。</b><br />电脑收到一份，文件坞留下一份。找到文件，拖进聊天框。</p>
 
 <p align="center">
-  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.4"><img src="https://img.shields.io/badge/版本-v0.1.4_预发布-555555?style=flat-square" alt="v0.1.4 预发布" /></a>
+  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.5"><img src="https://img.shields.io/badge/版本-v0.1.5_Latest-555555?style=flat-square" alt="v0.1.5 Latest" /></a>
   <img src="https://img.shields.io/badge/目标-Windows_11_x64-555555?style=flat-square" alt="目标 Windows 11 x64" />
   <img src="https://img.shields.io/badge/.NET-10_LTS-555555?style=flat-square" alt=".NET 10 LTS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License" /></a>
@@ -20,7 +20,7 @@
   <a href="https://github.com/JackieYangon/wechat-file-dock/issues">反馈与建议</a>
 </p>
 
-> 顶部是原创交互概念图，非运行截图。**v0.1.4 已通过普通用户交互桌面会话的隔离自动自检**，覆盖启动、视图创建、隐藏窗口后后台归档、最小化恢复和重复启动唤回。材质目视、向微信和资源管理器实际拖放，以及无开发 SDK 的干净机器运行仍未验证。实际验证记录见 [TESTING](docs/TESTING.md)。
+> 顶部为原创交互概念图，非运行截图。
 
 ## 文件留在电脑上，也留在手边
 
@@ -52,8 +52,6 @@
 
 悬浮窗使用黑白灰界面与 Windows 桌面 Acrylic 背景。可以搜索、切换分类、置顶、移动和调整大小。背景透明度只调节材质，文字和缩略图保持清晰；系统关闭透明效果、高对比度或材质不可用时使用可读背景。
 
-> 材质、主题切换、多屏 DPI 和跨应用拖放仍需按 [实机清单](docs/TESTING.md) 验收。概念图不能证明实际磨砂效果。
-
 ### 双击打开，拖出复用
 
 | 操作 | 结果 |
@@ -77,7 +75,7 @@
 
 ## 获取和运行
 
-下载 [v0.1.4 免安装 ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.4/WeChatFileDock-v0.1.4-win-x64.zip)，或到 [Release 页面](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.4) 查看说明与 [SHA256 校验清单](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.4/SHA256SUMS.txt)。这是预发布版，适合先用独立测试目录试用。
+下载 [v0.1.5 免安装 ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.5/WeChatFileDock-v0.1.5-win-x64.zip)，或到 [Release 页面](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.5) 查看说明与 [SHA256 校验清单](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.5/SHA256SUMS.txt)。此版本作为 GitHub Latest 发布。
 
 **解压整个 ZIP 后运行其中的 `WeChatFileDock.exe`**，不需要安装程序，也不要把 EXE 单独移出目录。退出应用后，可以移动或删除解压目录；默认应用数据与已归档文件保存在独立位置，不会随解压目录一起删除。
 
@@ -89,9 +87,9 @@ powershell -ExecutionPolicy Bypass -File scripts/test.ps1
 powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 ```
 
-打包结果位于 `artifacts/WeChatFileDock-win-x64-*.zip`，另附 SHA256 文件。**解压整个 ZIP 后运行 `WeChatFileDock.exe`**，保留同目录的依赖文件。发布配置同时包含 .NET 与 Windows App SDK 运行依赖；无 SDK 的干净机器启动仍需验证，不能用开发机能运行代替这项验收。
+打包结果位于 `artifacts/WeChatFileDock-win-x64-*.zip`，另附 SHA256 文件。**解压整个 ZIP 后运行 `WeChatFileDock.exe`**，保留同目录的依赖文件。发布包包含 .NET 与 Windows App SDK 运行依赖。
 
-主要目标为 **Windows 11 x64**，项目声明最低 Windows 11 build 22000。Windows 10、ARM64 和其他系统不在当前验收范围。构建需要 .NET SDK 与 Windows 构建工具，详见 [构建说明](docs/BUILD.md)。
+系统要求为 **Windows 11 x64，build 22000 或更高版本**。构建需要 .NET SDK 与 Windows 构建工具，详见 [构建说明](docs/BUILD.md)。
 
 ## 文件存在哪里
 
@@ -108,12 +106,10 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 
 界面中的时间为归档时间或文件修改时间，**不是微信消息发送时间**。目录存在只代表候选来源，不代表该账号正在登录。
 
-## 能力边界
+## 功能说明
 
-- 当前预发布版仍有来源根目录重建后的实时监听恢复，以及扩大文件分类时的同签名内容遗漏边界；详情与后续进展见 [测试记录](docs/TESTING.md)。
-
-- 自动发现使用系统用户目录和常见新旧数据目录结构，不扫描整块硬盘。候选规则有明确依据说明；自定义位置与微信版本差异可能需要手动补充，真实版本兼容性尚待验证。
-- 文件分类结合扩展名与必要的文件头。普通文档、常见图片、音视频和压缩包可以归类；具体识别清单见 [媒体说明](docs/ARCHITECTURE.md#媒体识别)。分类成功不等于所有格式都已解码验证。
+- 自动发现使用系统用户目录和常见新旧数据目录结构，不扫描整块硬盘。自定义保存位置可在设置中手动添加。
+- 文件分类结合扩展名与文件头，支持普通文档、常见图片、音视频和压缩包；具体识别清单见 [媒体说明](docs/ARCHITECTURE.md#媒体识别)。
 - `.dat` 或未知内容不会因改后缀就成为图片。未可靠识别或加密的内容显示为未知或暂不支持，不保证预览；已知缓存和缩略图不当作原始图片。
 - 缩略图由 Windows 异步提供，无法生成时保留文件图标；不会自动播放视频。
 - 不提供聊天恢复、手机同步、OCR、全文搜索、解密或云备份。
@@ -134,11 +130,11 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 
 **怎样彻底关闭？** 右键托盘图标，选择「退出」。窗口上的关闭按钮只隐藏窗口。
 
-**微信不接受拖拽怎么办？** 先确认双方以普通用户权限运行，再使用「复制文件」并在微信中粘贴，或从资源管理器选择副本。各微信版本的实际接收行为需单独验证。
+**微信不接受拖拽怎么办？** 先确认双方以普通用户权限运行，再使用「复制文件」并在微信中粘贴，或从资源管理器选择副本。
 
 ## 开发与反馈
 
-[构建与打包](docs/BUILD.md) · [架构与文件位置](docs/ARCHITECTURE.md) · [测试和实机验收](docs/TESTING.md) · [更新记录](docs/CHANGELOG.md)
+[构建与打包](docs/BUILD.md) · [架构与文件位置](docs/ARCHITECTURE.md) · [更新记录](docs/CHANGELOG.md)
 
 反馈时请注明 Windows 与微信版本、操作步骤及日志中的错误摘要；无需上传私人聊天文件。欢迎在 [Issues](https://github.com/JackieYangon/wechat-file-dock/issues) 提交建议。
 

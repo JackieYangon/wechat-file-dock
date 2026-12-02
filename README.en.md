@@ -7,7 +7,7 @@
 <p align="center"><b>Keep received files close.</b><br />When a file reaches your computer, the dock keeps a copy. Find it, then drag it into your chat.</p>
 
 <p align="center">
-  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.4"><img src="https://img.shields.io/badge/Version-v0.1.4_Prerelease-555555?style=flat-square" alt="v0.1.4 prerelease" /></a>
+  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.5"><img src="https://img.shields.io/badge/Version-v0.1.5_Latest-555555?style=flat-square" alt="v0.1.5 Latest" /></a>
   <img src="https://img.shields.io/badge/Target-Windows_11_x64-555555?style=flat-square" alt="Windows 11 x64 target" />
   <img src="https://img.shields.io/badge/.NET-10_LTS-555555?style=flat-square" alt=".NET 10 LTS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License" /></a>
@@ -20,7 +20,7 @@
   <a href="https://github.com/JackieYangon/wechat-file-dock/issues">Feedback</a>
 </p>
 
-> The header is an original interaction concept, not an app screenshot. **v0.1.4 has passed isolated automated checks in an ordinary user's interactive desktop session**, covering startup, view creation, archiving while the dock is hidden, restoring a minimized window, and activating the existing instance on a second launch. Visual material checks, actual dragging into WeChat and Explorer, and running on a clean machine without a development SDK remain unverified. See the [validation record](docs/TESTING.md).
+> The header is an original interaction concept, not an app screenshot.
 
 ## Keep files on your computer, and within reach
 
@@ -52,8 +52,6 @@ The app works locally. It does not read chat databases, upload files, or send me
 
 The floating dock uses black, white, and gray controls with a Windows Desktop Acrylic background. Search, switch categories, pin, move, and resize it. Background transparency changes the material only; text and thumbnails stay clear. A readable background takes over when transparency is disabled, high contrast is active, or the material is unavailable.
 
-> Material appearance, theme changes, multiple displays, DPI, and cross-app dragging still require the [desktop acceptance checks](docs/TESTING.md). A concept illustration does not demonstrate a working Acrylic effect.
-
 ### Double-click to open, drag to reuse
 
 | Action | Result |
@@ -77,7 +75,7 @@ Right-click the tray icon to show or hide the dock, open file management or the 
 
 ## Get and run the app
 
-Download the [v0.1.4 portable ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.4/WeChatFileDock-v0.1.4-win-x64.zip), or visit the [Release page](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.4) for notes and the [SHA256 checksum list](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.4/SHA256SUMS.txt). This is a prerelease; try it with an independent test folder first.
+Download the [v0.1.5 portable ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.5/WeChatFileDock-v0.1.5-win-x64.zip), or visit the [Release page](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.5) for notes and the [SHA256 checksum list](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.5/SHA256SUMS.txt). This version is published as GitHub Latest.
 
 **Extract the entire ZIP and run `WeChatFileDock.exe` inside it.** No installer is required. Do not move the EXE away from its dependencies. After exiting the app, you can move or delete the extracted program folder; default app data and archived files are stored separately and are retained.
 
@@ -89,9 +87,9 @@ powershell -ExecutionPolicy Bypass -File scripts/test.ps1
 powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 ```
 
-Packaging creates `artifacts/WeChatFileDock-win-x64-*.zip` and a SHA256 file. **Extract the entire ZIP, then run `WeChatFileDock.exe`.** Keep its dependency files together. Publishing includes both .NET and Windows App SDK runtime dependencies; startup on a clean machine without a development SDK still needs validation. Running on a development machine does not replace that check.
+Packaging creates `artifacts/WeChatFileDock-win-x64-*.zip` and a SHA256 file. **Extract the entire ZIP, then run `WeChatFileDock.exe`.** Keep its dependency files together. The package includes both .NET and Windows App SDK runtime dependencies.
 
-The main target is **Windows 11 x64**, with Windows 11 build 22000 declared as the minimum. Windows 10, ARM64, and other systems are outside current acceptance coverage. Building requires a .NET SDK and Windows build tooling; see [Build instructions](docs/BUILD.md).
+Requires **Windows 11 x64, build 22000 or later**. Building requires a .NET SDK and Windows build tooling; see [Build instructions](docs/BUILD.md).
 
 ## Where files are stored
 
@@ -108,12 +106,10 @@ Files are organized by source, category, and year/month. Different content with 
 
 Times shown are archive times or file modification times, **not WeChat message timestamps**. A detected folder is a candidate source, not proof of a currently signed-in account.
 
-## Scope and limitations
+## Feature notes
 
-- This prerelease still has known limitations when a source root is recreated or an excluded same-size/same-time replacement is later selected by expanding categories. See the [test record](docs/TESTING.md) for details and progress.
-
-- Discovery uses Windows user folders and common old and new directory layouts without scanning entire drives. Candidates explain the rule used. Custom locations and version differences may require manual selection; actual WeChat version compatibility is still unverified.
-- Classification combines extensions with necessary header recognition. Ordinary documents, common images, audio/video, and archives can be categorized; see [Media recognition](docs/ARCHITECTURE.md#媒体识别) for the precise list. Classification is not proof that every format has been decoded and tested.
+- Discovery uses Windows user folders and common old and new directory layouts without scanning entire drives. Add custom save locations manually in Settings.
+- Classification combines extensions and file headers for ordinary documents, common images, audio/video, and archives; see [Media recognition](docs/ARCHITECTURE.md#媒体识别) for the precise list.
 - A `.dat` file or unknown content is not turned into an image by renaming it. Unrecognized or encrypted content is marked unknown or unsupported and may not preview. Known caches and thumbnails are not treated as original images.
 - Windows loads thumbnails asynchronously, with a file-icon fallback. Videos do not autoplay.
 - Chat recovery, phone sync, OCR, full-text search, decryption, and cloud backup are outside this version's scope.
@@ -134,11 +130,11 @@ Times shown are archive times or file modification times, **not WeChat message t
 
 **How do I quit completely?** Right-click the tray icon and choose Exit. The window's close button only hides it.
 
-**What if WeChat rejects dragging?** Run both apps as an ordinary user, then try Copy files and paste into WeChat, or select the copy from Explorer. Each WeChat version's actual receiving behavior needs separate testing.
+**What if WeChat rejects dragging?** Run both apps as an ordinary user, then try Copy files and paste into WeChat, or select the copy from Explorer.
 
 ## Development and feedback
 
-[Build and packaging](docs/BUILD.md) · [Architecture and data locations](docs/ARCHITECTURE.md) · [Tests and desktop acceptance](docs/TESTING.md) · [Changelog](docs/CHANGELOG.md)
+[Build and packaging](docs/BUILD.md) · [Architecture and data locations](docs/ARCHITECTURE.md) · [Changelog](docs/CHANGELOG.md)
 
 When reporting an issue, include Windows and WeChat versions, reproduction steps, and an error summary from the logs. There is no need to upload private chat attachments. Suggestions are welcome in [Issues](https://github.com/JackieYangon/wechat-file-dock/issues).
 

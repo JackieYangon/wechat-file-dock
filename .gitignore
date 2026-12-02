@@ -8,3 +8,46 @@ artifacts/
 *.user
 *.suo
 .local/
+
+# Local environment and credentials; keep shareable configuration examples.
+.env
+.env.*
+!.env*.example
+!.env*.sample
+!.env*.template
+*.local.json
+secrets.json
+credentials.json
+.secrets/
+.credentials/
+
+# Private signing keys and credential bundles (public certificates stay visible).
+*.key
+*.pfx
+*.p12
+*private*.pem
+id_rsa
+id_ed25519
+
+# Per-machine editor, agent and cloud configuration. AGENTS.md remains tracked.
+.vscode/
+.idea/
+.codex/
+.agents/
+.aws/
+.azure/
+.ssh/
+
+# Accidentally launched app data in the repository root; fixtures remain visible.
+/settings.json
+/settings.json.invalid-*
+/settings.json.tmp-*
+/index.sqlite
+/index.sqlite-wal
+/index.sqlite-shm
+/Logs/
+/Archive/
+/smoke-result.json
+/smoke-error.txt
+/shutdown-error.txt
+*.log
