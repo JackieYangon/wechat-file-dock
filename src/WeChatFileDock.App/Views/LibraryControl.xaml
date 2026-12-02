@@ -9,7 +9,7 @@
 <ComboBox x:Name="SourceBox" HorizontalAlignment="Stretch" SelectionChanged="FilterChanged" AutomationProperties.Name="来源目录" DisplayMemberPath="Label"/>
 <ComboBox x:Name="TimeBox" Grid.Column="1" SelectedIndex="0" HorizontalAlignment="Stretch" SelectionChanged="FilterChanged" AutomationProperties.Name="归档时间"><ComboBoxItem Content="全部时间"/><ComboBoxItem Content="最近 24 小时"/><ComboBoxItem Content="最近 7 天"/><ComboBoxItem Content="最近 30 天"/></ComboBox></Grid>
 <Grid Grid.Row="3">
-<ListView x:Name="FileList" SelectionMode="Extended" CanDragItems="True" AllowDrop="False" DragItemsStarting="FilesDragStarting" DragItemsCompleted="DragCompleted" DoubleTapped="OpenDoubleTapped" KeyDown="ListKeyDown" ContainerContentChanging="ContainerChanged" HorizontalContentAlignment="Stretch">
+<ListView x:Name="FileList" SelectionMode="Extended" CanDragItems="True" AllowDrop="False" DragItemsStarting="FilesDragStarting" DragItemsCompleted="DragCompleted" DoubleTapped="OpenDoubleTapped" RightTapped="FileListRightTapped" KeyDown="ListKeyDown" ContainerContentChanging="ContainerChanged" HorizontalContentAlignment="Stretch">
 <ListView.ItemTemplate><DataTemplate x:DataType="vm:FileItemViewModel">
 <Grid Padding="0,9" ColumnSpacing="10"><Grid.ColumnDefinitions><ColumnDefinition Width="40"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
 <Grid Width="38" Height="38"><FontIcon Glyph="{x:Bind Glyph}" FontSize="25" Opacity="0.65"/><Image Source="{x:Bind Thumbnail,Mode=OneWay}" Stretch="Uniform"/></Grid>

@@ -1,6 +1,7 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using WeChatFileDock.App.Native;
 using WeChatFileDock.App.Services;
 using WeChatFileDock.App.ViewModels;
@@ -74,6 +75,24 @@ public sealed partial class LibraryControl : UserControl
     private async void PreviousPage(object sender, RoutedEventArgs e) { if (ViewModel is not null) { FileList.SelectedItems.Clear(); ViewModel.Page = Math.Max(0, ViewModel.Page - 1); await RefreshAsync(); } }
     private async void NextPage(object sender, RoutedEventArgs e) { if (ViewModel?.Files.Count == 80) { FileList.SelectedItems.Clear(); ViewModel.Page++; await RefreshAsync(); } }
     private List<FileItemViewModel> Selected() => FileList.SelectedItems.Cast<FileItemViewModel>().ToList();
+    private void FileListRightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        // ContextFlyout opens automatically, but a right tap does not select its
+        // row. Keep a selected group intact; otherwise target only the hit row.
+        // Keyboard context requests do not raise RightTapped and keep selection.
+        for (var element = e.OriginalSource as DependencyObject; element is not null && element != FileList;
+            element = VisualTreeHelper.GetParent(element))
+        {
+            if (element is not ListViewItem container) continue;
+            if (FileList.ItemFromContainer(container) is FileItemViewModel row && !FileList.SelectedItems.Contains(row))
+            {
+                FileList.SelectedItems.Clear();
+                FileList.SelectedItems.Add(row);
+            }
+            break;
+        }
+        // Leave the gesture unhandled so the built-in context flyout can open.
+    }
     private string[] SelectedPaths()
     {
         var rows = Selected();
