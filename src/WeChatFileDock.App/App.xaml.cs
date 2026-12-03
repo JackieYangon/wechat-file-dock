@@ -39,6 +39,8 @@ public partial class App : Application
                 _dock.Library.ShowMessage($"已自动连接 {_services.Settings.Sources.Count} 个微信附件目录，包含下级日期目录；正在后台归档。");
             if (!_services.Settings.SetupComplete) ShowSettings();
             Diagnostics.Write("Application started");
+            _ = UpdateBootstrap.CleanupCompletedAsync(Environment.GetCommandLineArgs());
+            StartUpdateChecks();
         }
         catch (Exception ex)
         {
@@ -218,7 +220,9 @@ public partial class App : Application
     {
         if (_exiting || _dock?.Library.IsDragging == true || _manager?.Library.IsDragging == true) return;
         _exiting = true;
-        try { if (_services is not null) await _services.DisposeAsync(); }
+        _updateLifetime.Cancel(); _updateTimer?.Stop();
+        bool saved = false;
+        try { if (_services is not null) await _services.DisposeAsync(); saved = true; }
         catch (Exception ex)
         {
             Environment.ExitCode = 1;
@@ -235,6 +239,11 @@ public partial class App : Application
         _activationWait?.Unregister(null); _tray?.Dispose();
         _settingsWindow?.Close(); _manager?.Close();
         if (_dock is not null) { _dock.AllowClose = true; _dock.Close(); }
+        if (saved && _afterSafeShutdown is not null)
+        {
+            try { _afterSafeShutdown(); }
+            catch (Exception ex) { Environment.ExitCode = 1; StartupFailure.Report(ex, "Update shutdown handshake failed", operationMessage: "更新已取消，原程序文件保持不变。请重新打开后重试。"); }
+        }
         Exit();
     }
 }

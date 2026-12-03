@@ -35,7 +35,8 @@ internal static class Program
             foreach (var name in new[] { "readonly-save", "engine-start", "paused-rollback", "first-setup", "status-state",
                 "invalid-settings", "locked-settings", "offline-settings", "missing-settings", "source-identity",
                 "geometry-success", "geometry-rollback", "geometry-paused-rollback", "geometry-rollback-unchanged", "geometry-early-await", "paused-save", "journal-handoff", "journal-handoff-cleanup",
-                "auto-setup", "auto-fallback", "auto-preserve", "auto-concurrent" })
+                "auto-setup", "auto-fallback", "auto-preserve", "auto-concurrent",
+                "update-preferences", "update-preferences-corrupt", "update-preferences-locked" })
             {
                 var directory = Path.Combine(fixtureRoot, name);
                 Directory.CreateDirectory(directory);
@@ -67,7 +68,7 @@ internal static class Program
                 Require(child.ExitCode == 0, name + " child failed with exit " + child.ExitCode);
                 Console.WriteLine("PASS " + name);
             }
-            Console.WriteLine("PASS 22 isolated service scenarios; real settings files, SQLite and filesystem watchers.");
+            Console.WriteLine("PASS 25 isolated service scenarios; real settings files, SQLite and filesystem watchers.");
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine("FAIL " + ex); return 1; }
@@ -115,6 +116,9 @@ internal static class Program
                 case "auto-fallback": await AutoSetupRegression.FailureFallbackAsync(root); break;
                 case "auto-preserve": await AutoSetupRegression.PreserveChoicesAsync(root); break;
                 case "auto-concurrent": await AutoSetupRegression.ManualSaveWinsAsync(root); break;
+                case "update-preferences": await UpdatePreferencesRegression.DefaultsAndPersistenceAsync(root); break;
+                case "update-preferences-corrupt": await UpdatePreferencesRegression.CorruptRecoveryAsync(root); break;
+                case "update-preferences-locked": await UpdatePreferencesRegression.LockedFilesAsync(root); break;
                 default: throw new ArgumentException("Unknown isolated test case.");
             }
             return 0;

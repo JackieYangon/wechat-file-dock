@@ -50,4 +50,8 @@ id_ed25519
 /smoke-result.json
 /smoke-error.txt
 /shutdown-error.txt
+/updates.json
+/updates.json.invalid-*
+/updates.json.tmp-*
+/.wfd-update.lock
 *.log

@@ -7,7 +7,7 @@
 <p align="center"><b>收到的文件，留在手边。</b><br />电脑收到一份，文件坞留下一份。找到文件，拖进聊天框。</p>
 
 <p align="center">
-  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.6"><img src="https://img.shields.io/badge/版本-v0.1.6_Latest-555555?style=flat-square" alt="v0.1.6 Latest" /></a>
+  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.7"><img src="https://img.shields.io/badge/版本-v0.1.7_Latest-555555?style=flat-square" alt="v0.1.7 Latest" /></a>
   <img src="https://img.shields.io/badge/目标-Windows_11_x64-555555?style=flat-square" alt="目标 Windows 11 x64" />
   <img src="https://img.shields.io/badge/.NET-10_LTS-555555?style=flat-square" alt=".NET 10 LTS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License" /></a>
@@ -77,9 +77,13 @@
 
 ## 获取和运行
 
-下载 [v0.1.6 免安装 ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.6/WeChatFileDock-v0.1.6-win-x64.zip)，或到 [Release 页面](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.6) 查看说明与 [SHA256 校验清单](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.6/SHA256SUMS.txt)。此版本作为 GitHub Latest 发布。
+下载 [v0.1.7 免安装 ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.7/WeChatFileDock-v0.1.7-win-x64.zip)，或到 [Release 页面](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.7) 查看说明与 [SHA256 校验清单](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.7/SHA256SUMS.txt)。此版本作为 GitHub Latest 发布。
 
 **解压整个 ZIP 后运行其中的 `WeChatFileDock.exe`**，不需要安装程序，也不要把 EXE 单独移出目录。退出应用后，可以移动或删除解压目录；默认应用数据与已归档文件保存在独立位置，不会随解压目录一起删除。
+
+在设置的“软件更新”中可手动检查新版本，也可开关每天自动检查。自动检查发现落后至少 3 个正式版本时会提醒，同一版本不会反复弹窗。**只有点击“下载并重启更新”后才会下载和更新**；选择“稍后”可继续使用当前版本。更新会保留设置与归档，完成后重新打开程序。检查更新需要连接 GitHub；网络不可用时可稍后重试。
+
+v0.1.6 及更早版本需要先手动下载新版 ZIP，之后即可使用应用内更新。
 
 开发者可在 Windows 上从源码构建：
 

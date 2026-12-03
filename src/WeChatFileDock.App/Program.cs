@@ -9,9 +9,13 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // The staged portable app also performs file replacement. This must run
+        // before the desktop check, profile mutex, or any WinUI initialization.
+        if (args.Contains("--apply-update")) return UpdateBootstrap.RunHelper(args);
         if (!ValidateArguments(args)) return 1;
         try
         {
+            if (!UpdateBootstrap.WaitForInstallation(showDialog: !args.Contains("--smoke-test"))) return 1;
             Diagnostics.Write($"Process entered; interactive={Environment.UserInteractive}; session={System.Diagnostics.Process.GetCurrentProcess().SessionId}");
             if (!Environment.UserInteractive)
             {

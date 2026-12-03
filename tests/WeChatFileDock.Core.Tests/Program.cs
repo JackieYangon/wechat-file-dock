@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using WeChatFileDock.Core;
+using WeChatFileDock.Core.Updates;
 
 if(args.Length>0 && args[0]=="--crash") { await CrashChild(args[1],args[2]); return; }
 var tests=new List<(string Name,Func<Task> Run)>
@@ -36,6 +37,22 @@ var tests=new List<(string Name,Func<Task> Run)>
     ("filters pagination and statistics return correct records",QueryAndStatistics),
     ("format filters combine with category search source and date before paging",FormatFilterRegression.CombinesFiltersBeforePaging),
     ("format filters normalize extensions and parameterize unusual values",FormatFilterRegression.NormalizesAndParameterizesExtensions),
+    ("update metadata checks never download packages",UpdateCheckRegression.LatestCheckNeverDownloads),
+    ("update checks count stable versions across release pages",UpdateCheckRegression.CountsStableVersionsAcrossPages),
+    ("update checks reject untrusted release metadata",UpdateCheckRegression.RejectsUntrustedReleaseMetadata),
+    ("update metadata failures remain bounded",UpdateCheckRegression.MetadataFailuresAreBounded),
+    ("update downloads commit only verified packages",UpdateCheckRegression.DownloadsOnlyVerifiedPackage),
+    ("corrupt update downloads never commit",UpdateCheckRegression.CorruptDownloadsNeverCommit),
+    ("cancelled update download removes only its own partial",UpdateCheckRegression.CancellationOnlyRemovesOwnedPartial),
+    ("update downloads reject unsafe destination paths",UpdateCheckRegression.RejectsUnsafeDownloadTargets),
+    ("portable updates preserve user files while replacing the package",PortableUpdateRegression.InstallsCompletePackagePreservingData),
+    ("portable updates require confirmation and unchanged payload",PortableUpdateRegression.RequiresConfirmationAndUntamperedPayload),
+    ("portable update failures roll back every modified file",PortableUpdateRegression.RollsBackEveryModifiedFile),
+    ("a locked runtime prevents portable update changes",PortableUpdateRegression.LockedRuntimeLeavesOriginalPackageIntact),
+    ("portable updates reject dangerous ZIP paths",PortableUpdateRegression.RejectsDangerousZipPaths),
+    ("portable updates reject invalid versions and directory overlaps",PortableUpdateRegression.RejectsInvalidPackagesAndLocations),
+    ("portable ZIP expansion and file counts stay bounded",PortableUpdateRegression.BoundsZipExpansionAndFileCount),
+    ("portable update lock probes do not create installation files",PortableUpdateRegression.InstallationLockDoesNotMutateOnProbe),
     ("first-run opt-out does not skip offline new files on restart",BaselineRestart),
     ("first offline source establishes opt-out baseline before monitoring",FirstOfflineBaseline),
     ("returning source with baseline imports files received while offline",EstablishedBaselineOfflineReturn),

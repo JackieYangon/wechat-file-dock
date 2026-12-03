@@ -7,5 +7,6 @@
     <ProjectReference Include="../../src/WeChatFileDock.Core/WeChatFileDock.Core.csproj" />
     <Compile Include="../../src/WeChatFileDock.App/Services/AppServices.cs" Link="Services/AppServices.cs" />
     <Compile Include="../../src/WeChatFileDock.App/Services/SettingsStore.cs" Link="Services/SettingsStore.cs" />
+    <Compile Include="../../src/WeChatFileDock.App/Services/UpdatePreferences.cs" Link="Services/UpdatePreferences.cs" />
   </ItemGroup>
 </Project>

@@ -64,6 +64,30 @@ public sealed class SettingsWindow : Window
         panel.Children.Add(new TextBlock { Text = "0：不透明背景　·　100：最大桌面透出。文字和文件缩略图始终保持清晰。系统关闭透明效果时会使用单色背景。", TextWrapping = TextWrapping.Wrap, FontSize = 12, Opacity = .65 });
         _pin.IsChecked = services.Settings.AlwaysOnTop; _show.IsChecked = services.Settings.ShowOnLaunch; _startup.IsChecked = services.Settings.RunAtLogin;
         panel.Children.Add(_pin); panel.Children.Add(_show); panel.Children.Add(_startup);
+        panel.Children.Add(Heading("软件更新"));
+        var app = (App)Application.Current;
+        panel.Children.Add(new TextBlock { Text = "当前版本 v" + App.CurrentVersionText, FontSize = 12 });
+        var automaticUpdates = new CheckBox { Content = "每天自动检查更新", IsChecked = app.AutomaticUpdateChecks };
+        bool updatingCheck = false;
+        RoutedEventHandler updatePreference = (_, _) =>
+        {
+            if (updatingCheck) return;
+            try { app.SetAutomaticUpdateChecks(automaticUpdates.IsChecked == true); }
+            catch (Exception ex)
+            {
+                updatingCheck = true; automaticUpdates.IsChecked = app.AutomaticUpdateChecks; updatingCheck = false;
+                _message.Text = "无法保存更新设置：" + ex.Message;
+            }
+        };
+        automaticUpdates.Checked += updatePreference; automaticUpdates.Unchecked += updatePreference;
+        panel.Children.Add(automaticUpdates);
+        panel.Children.Add(new TextBlock { Text = "落后至少 3 个正式版本时提醒；只有点击“下载并重启更新”后才会下载和更新。", FontSize = 12, Opacity = .65, TextWrapping = TextWrapping.Wrap });
+        panel.Children.Add(Button("检查更新", async () => await app.CheckForUpdatesAsync(this)));
+        var updateStatus = new TextBlock { Text = app.UpdateStatus, FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        EventHandler statusChanged = (_, _) => updateStatus.Text = app.UpdateStatus;
+        app.UpdateStatusChanged += statusChanged;
+        Closed += (_, _) => app.UpdateStatusChanged -= statusChanged;
+        panel.Children.Add(updateStatus);
         panel.Children.Add(Heading("归档与诊断"));
         panel.Children.Add(_stats);
         var operations = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
