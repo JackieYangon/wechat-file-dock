@@ -353,11 +353,19 @@ public sealed class ArchiveStore
     {
         query ??= new();
         string sort = query.Sort switch { "name" => "original_name COLLATE NOCASE ASC", "size" => "size DESC", _ => "archived_ticks DESC" };
+        var extensions = query.Extensions?.Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value.Trim()).Select(value => value.StartsWith('.') ? value : "." + value)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray() ?? [];
+        // Only parameter names enter SQL. Filtering happens before paging and
+        // uses the stored original extension, without changing archived files.
+        string formatFilter = extensions.Length == 0 ? "" : "AND extension COLLATE NOCASE IN (" +
+            string.Join(",", Enumerable.Range(0, extensions.Length).Select(index => "$ext" + index)) + ") ";
         using var cmd = Command(c, "SELECT * FROM records WHERE status IN ('Archived','Failed','Missing') " +
             "AND ($search IS NULL OR instr(lower(original_name),lower($search))>0) AND ($cat IS NULL OR category=$cat) " +
-            "AND ($sid IS NULL OR source_id=$sid) AND ($since IS NULL OR archived_ticks >= $since) ORDER BY " + sort + ",id DESC LIMIT $limit OFFSET $offset",
+            "AND ($sid IS NULL OR source_id=$sid) AND ($since IS NULL OR archived_ticks >= $since) " + formatFilter + "ORDER BY " + sort + ",id DESC LIMIT $limit OFFSET $offset",
             ("$search",string.IsNullOrWhiteSpace(query.Search) ? null : query.Search),("$cat",query.Category.HasValue ? (int)query.Category.Value : null),
             ("$sid",query.SourceId),("$since",query.Since?.UtcTicks),("$limit",Math.Clamp(query.Limit,1,1000)),("$offset",Math.Max(query.Offset,0)));
+        for (int index = 0; index < extensions.Length; index++) cmd.Parameters.AddWithValue("$ext" + index, extensions[index]);
         using var r = await cmd.ExecuteReaderAsync(); var result = new List<ArchiveRecord>();
         while(await r.ReadAsync()) { var record = Read(r); if(record.Status=="Archived" && !File.Exists(record.ArchivePath)) record = record with { Status="Missing",Note="归档副本已不在原位置，请检查磁盘或重新导入。" }; result.Add(record); }
         return result;

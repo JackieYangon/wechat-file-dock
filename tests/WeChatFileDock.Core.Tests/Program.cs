@@ -25,10 +25,17 @@ var tests=new List<(string Name,Func<Task> Run)>
     ("archive path nesting and links are rejected",PathSafety),
     ("bounded candidate discovery handles old/new layouts and accounts",Discovery),
     ("linked discovery candidate does not hide valid sibling folders",DiscoveryFailureIsolation),
+    ("configured WeChat storage takes priority over default locations",WeChatDiscoveryRegression.ConfiguredLocationWins),
+    ("WeChat storage hints validate encodings and fall back safely",WeChatDiscoveryRegression.HintFormatsAndFallback),
+    ("explicit WeChat discovery scopes remain bounded",WeChatDiscoveryRegression.ExplicitScopesRemainBounded),
+    ("discovered attachment roots archive deep folders and new months",WeChatDiscoveryRegression.NestedAttachmentsArchiveAndWatch),
+    ("WeChat discovery skips linked candidates without losing siblings",WeChatDiscoveryRegression.LinkedCandidatesAreSkipped),
     ("source identities merge historical aliases without reviving ignored files",SourceIdentityMigration),
     ("restored source clears obsolete failures without duplicate copies",RecoveredSourceClearsFailure),
     ("source retries preserve other recoverable staged versions",SourceRetryPreservesStagedVersion),
     ("filters pagination and statistics return correct records",QueryAndStatistics),
+    ("format filters combine with category search source and date before paging",FormatFilterRegression.CombinesFiltersBeforePaging),
+    ("format filters normalize extensions and parameterize unusual values",FormatFilterRegression.NormalizesAndParameterizesExtensions),
     ("first-run opt-out does not skip offline new files on restart",BaselineRestart),
     ("first offline source establishes opt-out baseline before monitoring",FirstOfflineBaseline),
     ("returning source with baseline imports files received while offline",EstablishedBaselineOfflineReturn),
@@ -217,7 +224,7 @@ static async Task Discovery()
     Directory.CreateDirectory(Path.Combine(candidates,"account-one","FileStorage","File"));
     Directory.CreateDirectory(Path.Combine(candidates,"account-two","msg","attach"));
     var found=await new DiscoveryService().DiscoverAsync(new[]{candidates}); var own=found.Where(s=>s.Path.StartsWith(candidates,StringComparison.OrdinalIgnoreCase)).ToArray();
-    Check(own.Length==2 && own.All(s=>!s.Enabled && s.Evidence.Contains("候选")),"Candidate rules or explicit confirmation missing");
+    Check(own.Length==2 && own.All(s=>s.Enabled && s.Evidence.Contains("微信")),"Recognized attachment folders were not selected automatically");
     Check(own.Select(s=>s.Id).Distinct().Count()==2,"Account IDs collided");
 }
 static async Task QueryAndStatistics()

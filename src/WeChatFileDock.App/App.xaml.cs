@@ -35,6 +35,8 @@ public partial class App : Application
             if (!_services.Settings.SetupComplete || (_services.Settings.ShowOnLaunch && !Environment.GetCommandLineArgs().Contains("--background"))) _dock.ShowDock();
             await _services.InitializeAsync();
             if (Environment.GetCommandLineArgs().Contains("--smoke-test")) { await SmokeTestAsync(); return; }
+            if (await _services.TryAutoConfigureAsync())
+                _dock.Library.ShowMessage($"已自动连接 {_services.Settings.Sources.Count} 个微信附件目录，包含下级日期目录；正在后台归档。");
             if (!_services.Settings.SetupComplete) ShowSettings();
             Diagnostics.Write("Application started");
         }

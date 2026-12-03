@@ -7,7 +7,8 @@ public sealed record ArchiveRecord(long Id, string OriginalName, string SourcePa
     DateTimeOffset DiscoveredAt, DateTimeOffset ArchivedAt, DateTimeOffset SourceModifiedAt,
     string Status, string? Note);
 public sealed record ArchiveQuery(string? Search = null, FileCategory? Category = null, string? SourceId = null,
-    DateTimeOffset? Since = null, string Sort = "time", int Offset = 0, int Limit = 100);
+    DateTimeOffset? Since = null, string Sort = "time", int Offset = 0, int Limit = 100,
+    IReadOnlyList<string>? Extensions = null);
 public sealed record ArchiveStatistics(long Count, long TotalBytes, long FailedCount, long IgnoredCount);
 public sealed record Classification(FileCategory Category, string? ActualExtension = null, string? Note = null);
 public sealed record ScanProgress(int Discovered, string? CurrentPath, bool IsScanning);

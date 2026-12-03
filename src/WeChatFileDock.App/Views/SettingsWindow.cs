@@ -37,8 +37,8 @@ public sealed class SettingsWindow : Window
         root.Children.Add(new ScrollViewer { Content = panel, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled });
         panel.Children.Add(new TextBlock { Text = "收到的文件，留在手边。", FontSize = 26, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
         panel.Children.Add(new TextBlock { Text = "文件会复制到独立归档目录。清理微信记录或退出微信，不会删除已归档的副本。", TextWrapping = TextWrapping.Wrap, Opacity = .75 });
-        panel.Children.Add(Heading("1  确认来源目录"));
-        panel.Children.Add(new TextBlock { Text = "自动发现的是候选附件位置，不代表当前登录账号。仅勾选需要归档的目录；自定义位置可手动选择或从上级目录检测。", TextWrapping = TextWrapping.Wrap, FontSize = 12, Opacity = .65 });
+        panel.Children.Add(Heading("1  微信文件目录"));
+        panel.Children.Add(new TextBlock { Text = "自动读取微信保存位置，连接文件、视频和附件目录，并扫描下面的月份等子目录。检测不到时，可选择保存位置或手动添加附件目录。", TextWrapping = TextWrapping.Wrap, FontSize = 12, Opacity = .65 });
         panel.Children.Add(_sources);
         var sourceButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         sourceButtons.Children.Add(Button("重新检测", async () => await DiscoverAsync()));
@@ -106,13 +106,40 @@ public sealed class SettingsWindow : Window
     {
         if (_busy) return;
         _busy = true; _progress.Visibility = Visibility.Visible;
-        try { var found = await new DiscoveryService().DiscoverAsync(extra); foreach (var source in found) AddSource(source); _message.Text = found.Count == 0 ? "未发现常见附件目录。请在微信设置中确认保存位置，再添加目录。" : $"发现 {found.Count} 个候选目录，请勾选需要监控的范围。"; }
+        try
+        {
+            var found = await new DiscoveryService().DiscoverAsync(extra);
+            if (found.Count == 0) _message.Text = "未能自动找到微信附件目录。请添加微信的保存位置或具体附件目录。";
+            else AddDiscoveredSources(found);
+        }
         finally { _busy = false; _progress.Visibility = Visibility.Collapsed; }
+    }
+    private void AddDiscoveredSources(IReadOnlyList<SourceFolder> found)
+    {
+        int added = 0;
+        foreach (var source in found)
+        {
+            // Keep both enabled and unchecked choices. A discovered child (or
+            // parent) must not introduce overlap or re-enable a user's scope.
+            if (_sourceRows.Any(row => PathPolicy.IsWithin(source.Path, row.Source.Path) || PathPolicy.IsWithin(row.Source.Path, source.Path))) continue;
+            AddSource(source);
+            added++;
+        }
+        _message.Text = added == 0
+            ? "检测到的目录与已有来源重合，已保留原有目录和勾选状态。"
+            : $"已添加 {added} 个微信附件目录并选中，包含下级日期目录。" +
+                (added < found.Count ? "其余目录与已有来源重合，保留原有目录和勾选状态。" : "");
     }
     private async Task AddFolderAsync()
     {
         var p = await PickFolderAsync(); if (p is null) return;
         p = PathPolicy.Normalize(p);
+        var found = await new DiscoveryService().DiscoverAsync([p]);
+        if (found.Count > 0)
+        {
+            AddDiscoveredSources(found);
+            return;
+        }
         AddSource(new SourceFolder(SourceIdentity.FromPath(p), p, "手动选择 · 请仅选择附件目录", true));
     }
     private async Task<string?> PickFolderAsync()

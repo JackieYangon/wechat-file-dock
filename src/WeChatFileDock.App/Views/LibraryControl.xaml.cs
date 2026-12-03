@@ -20,6 +20,7 @@ public sealed partial class LibraryControl : UserControl
     public bool IsDragging => ViewModel?.IsDragging == true;
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly DispatcherTimer _searchTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
+    private bool _updatingFormats;
     public LibraryControl()
     {
         InitializeComponent();
@@ -34,6 +35,7 @@ public sealed partial class LibraryControl : UserControl
         ViewModel = new LibraryViewModel(services);
         FileList.ItemsSource = ViewModel.Files;
         AdvancedFilters.Visibility = management ? Visibility.Visible : Visibility.Collapsed;
+        ReloadFormats();
         ReloadSources();
     }
     public void ReloadSources()
@@ -64,13 +66,30 @@ public sealed partial class LibraryControl : UserControl
     }
     private async void FilterChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (ViewModel is null) return;
+        if (ViewModel is null || _updatingFormats) return;
         FileList.SelectedItems.Clear(); ViewModel.Category = CategoryBox.SelectedIndex <= 0 ? null : (FileCategory)(CategoryBox.SelectedIndex - 1);
+        if (ReferenceEquals(sender, CategoryBox)) ReloadFormats();
+        ViewModel.Extensions = (FormatBox.SelectedItem as FormatChoice)?.Extensions;
         ViewModel.Sort = SortBox.SelectedIndex switch { 1 => "name", 2 => "size", _ => "time" };
         ViewModel.SourceId = (SourceBox.SelectedItem as SourceChoice)?.Id;
         ViewModel.Since = TimeBox.SelectedIndex switch { 1 => DateTimeOffset.UtcNow.AddDays(-1), 2 => DateTimeOffset.UtcNow.AddDays(-7), 3 => DateTimeOffset.UtcNow.AddDays(-30), _ => null };
         ViewModel.Page = 0;
         await RefreshAsync();
+    }
+    private void ReloadFormats()
+    {
+        if (ViewModel is null) return;
+        _updatingFormats = true;
+        try
+        {
+            var choices = new List<FormatChoice> { new("全部格式", null) };
+            foreach (var group in CommonFormats.Where(group => ViewModel.Category is null || group.Category == ViewModel.Category))
+                choices.AddRange(group.Choices);
+            FormatBox.ItemsSource = choices;
+            FormatBox.SelectedIndex = 0;
+            ViewModel.Extensions = null;
+        }
+        finally { _updatingFormats = false; }
     }
     private async void PreviousPage(object sender, RoutedEventArgs e) { if (ViewModel is not null) { FileList.SelectedItems.Clear(); ViewModel.Page = Math.Max(0, ViewModel.Page - 1); await RefreshAsync(); } }
     private async void NextPage(object sender, RoutedEventArgs e) { if (ViewModel?.Files.Count == 80) { FileList.SelectedItems.Clear(); ViewModel.Page++; await RefreshAsync(); } }
@@ -143,4 +162,29 @@ public sealed partial class LibraryControl : UserControl
     private void Run(Action action) { try { action(); } catch (Exception ex) { ShowMessage(ex.Message); Diagnostics.Write("File action failed", ex); } }
     public void ShowMessage(string message) { MessageText.Text = message; MessageText.Visibility = Visibility.Visible; }
     private sealed record SourceChoice(string? Id, string Label);
+    private sealed record FormatChoice(string Label, IReadOnlyList<string>? Extensions);
+    private static readonly (FileCategory Category, FormatChoice[] Choices)[] CommonFormats =
+    [
+        (FileCategory.Document, [
+            new("PDF (.pdf)", [".pdf"]), new("Word (.doc)", [".doc"]), new("Word (.docx)", [".docx"]),
+            new("Excel (.xls)", [".xls"]), new("Excel (.xlsx)", [".xlsx"]),
+            new("PowerPoint (.ppt)", [".ppt"]), new("PowerPoint (.pptx)", [".pptx"]),
+            new("文本 (.txt)", [".txt"]), new("CSV (.csv)", [".csv"]), new("Markdown (.md)", [".md"]),
+            new("RTF (.rtf)", [".rtf"]), new("JSON (.json)", [".json"]), new("XML (.xml)", [".xml"]),
+            new("HTML (.html / .htm)", [".html", ".htm"])]),
+        (FileCategory.Image, [
+            new("JPG (.jpg / .jpeg)", [".jpg", ".jpeg"]), new("PNG (.png)", [".png"]),
+            new("GIF (.gif)", [".gif"]), new("WebP (.webp)", [".webp"]), new("BMP (.bmp)", [".bmp"]),
+            new("TIFF (.tif / .tiff)", [".tif", ".tiff"])]),
+        (FileCategory.Video, [
+            new("MP4 (.mp4)", [".mp4"]), new("AVI (.avi)", [".avi"]), new("MKV (.mkv)", [".mkv"]),
+            new("MOV (.mov)", [".mov"]), new("WebM (.webm)", [".webm"]), new("M4V (.m4v)", [".m4v"])]),
+        (FileCategory.Audio, [
+            new("MP3 (.mp3)", [".mp3"]), new("M4A (.m4a)", [".m4a"]), new("WAV (.wav)", [".wav"]),
+            new("FLAC (.flac)", [".flac"]), new("OGG (.ogg)", [".ogg"]), new("AAC (.aac)", [".aac"])]),
+        (FileCategory.Archive, [
+            new("ZIP (.zip)", [".zip"]), new("RAR (.rar)", [".rar"]), new("7Z (.7z)", [".7z"]),
+            new("TAR (.tar)", [".tar"]), new("GZIP (.gz)", [".gz"])]),
+        (FileCategory.Other, [new("DAT (.dat)", [".dat"]), new("BIN (.bin)", [".bin"])])
+    ];
 }

@@ -44,6 +44,7 @@ public sealed class LibraryViewModel(AppServices services) : ObservableModel
     public ObservableCollection<FileItemViewModel> Files { get; } = [];
     public string Search { get; set; } = "";
     public FileCategory? Category { get; set; }
+    public IReadOnlyList<string>? Extensions { get; set; }
     public string? SourceId { get; set; }
     public DateTimeOffset? Since { get; set; }
     public string Sort { get; set; } = "time";
@@ -54,7 +55,7 @@ public sealed class LibraryViewModel(AppServices services) : ObservableModel
     public string Summary { get => _summary; private set { _summary = value; Notify(); } }
     private string _status = "";
     public string Status { get => _status; private set { _status = value; Notify(); } }
-    private ArchiveQuery CurrentQuery() => new(Search, Category, SourceId, Since, Sort, Page * 80, 80);
+    private ArchiveQuery CurrentQuery() => new(Search, Category, SourceId, Since, Sort, Page * 80, 80, Extensions);
     public async Task RefreshAsync(Func<bool>? canReplaceRows = null)
     {
         if (_refreshing || IsDragging || canReplaceRows?.Invoke() == false) return;

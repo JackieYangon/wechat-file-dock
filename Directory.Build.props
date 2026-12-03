@@ -1,1 +1,1 @@
-<Project><PropertyGroup><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><LangVersion>latest</LangVersion><Deterministic>true</Deterministic><Version>0.1.5</Version><RestorePackagesWithLockFile>true</RestorePackagesWithLockFile></PropertyGroup></Project>
+<Project><PropertyGroup><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><LangVersion>latest</LangVersion><Deterministic>true</Deterministic><Version>0.1.6</Version><RestorePackagesWithLockFile>true</RestorePackagesWithLockFile></PropertyGroup></Project>

@@ -7,7 +7,7 @@
 <p align="center"><b>收到的文件，留在手边。</b><br />电脑收到一份，文件坞留下一份。找到文件，拖进聊天框。</p>
 
 <p align="center">
-  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.5"><img src="https://img.shields.io/badge/版本-v0.1.5_Latest-555555?style=flat-square" alt="v0.1.5 Latest" /></a>
+  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.6"><img src="https://img.shields.io/badge/版本-v0.1.6_Latest-555555?style=flat-square" alt="v0.1.6 Latest" /></a>
   <img src="https://img.shields.io/badge/目标-Windows_11_x64-555555?style=flat-square" alt="目标 Windows 11 x64" />
   <img src="https://img.shields.io/badge/.NET-10_LTS-555555?style=flat-square" alt=".NET 10 LTS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License" /></a>
@@ -31,7 +31,7 @@
 | 你需要做什么 | 文件坞怎样帮忙 |
 | --- | --- |
 | 过几天再打开同一份方案 | 留下独立副本，不再依赖微信源目录 |
-| 找刚收到的文档、图片或视频 | 按文件名搜索，按类型、来源和归档时间筛选 |
+| 找刚收到的文档、图片或视频 | 按文件名搜索，按分类、PDF/Word/MP4 等格式、来源和归档时间筛选 |
 | 再次把文件交给同事 | 从悬浮窗拖出真实文件，或复制文件后粘贴 |
 | 专心做当前工作 | 隐藏悬浮窗，后台继续归档；新文件不弹窗抢焦点 |
 
@@ -39,10 +39,12 @@
 
 ## 四步开始留存
 
-1. **检测。** 第一次打开后自动查找常见微信数据目录，显示候选路径及检测依据。
-2. **确认。** 勾选需要监控的目录；多账号分别选择。自定义保存位置可手动添加，之后也可以重新检测或移除。
-3. **选位置。** 确认独立归档目录和文件类型，决定是否导入已有文件。来源与归档不能相同或互相嵌套。
-4. **开始。** 文件写入稳定后复制、校验并入库。用悬浮窗查找、双击打开，或把文件拖到目标应用。
+1. **打开。** 完整解压 ZIP，运行 `WeChatFileDock.exe`。
+2. **自动连接。** 首次使用优先读取微信保存位置配置，再查找默认数据目录；找到附件目录后自动开始归档。检测失败时再手动选择目录。
+3. **按需调整。** 在设置中查看已连接的账号附件目录，更改独立归档位置、归档类型或是否导入已有文件。已有手动配置会保留。
+4. **查找复用。** 文件写入稳定后复制、校验并入库。按分类和格式查找，双击打开，或复制到目标应用。
+
+新版微信会自动识别 `xwechat_files\<账号>\msg` 下的 `file`、`video`、`attach`，递归读取月份和更深层附件目录；不需要逐个月添加。微信程序安装目录与文件保存目录可以在不同位置。
 
 **文件会复制到独立归档目录。清理微信记录或退出微信，不会删除已归档的副本。** 尚未归档完成就被删除的文件无法恢复。
 
@@ -50,7 +52,7 @@
 
 ### 桌面上的一小块文件架
 
-悬浮窗使用黑白灰界面与 Windows 桌面 Acrylic 背景。可以搜索、切换分类、置顶、移动和调整大小。背景透明度只调节材质，文字和缩略图保持清晰；系统关闭透明效果、高对比度或材质不可用时使用可读背景。
+悬浮窗使用黑白灰界面与 Windows 桌面 Acrylic 背景。可以搜索、切换分类、置顶、移动和调整大小。分类下还有格式筛选：文档可选 PDF、DOC、DOCX、XLSX、PPTX 等，视频可选 MP4、AVI、MKV 等；选择“全部格式”即可恢复显示。背景透明度只调节材质，文字和缩略图保持清晰；系统关闭透明效果、高对比度或材质不可用时使用可读背景。
 
 ### 双击打开，拖出复用
 
@@ -75,7 +77,7 @@
 
 ## 获取和运行
 
-下载 [v0.1.5 免安装 ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.5/WeChatFileDock-v0.1.5-win-x64.zip)，或到 [Release 页面](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.5) 查看说明与 [SHA256 校验清单](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.5/SHA256SUMS.txt)。此版本作为 GitHub Latest 发布。
+下载 [v0.1.6 免安装 ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.6/WeChatFileDock-v0.1.6-win-x64.zip)，或到 [Release 页面](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.6) 查看说明与 [SHA256 校验清单](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.6/SHA256SUMS.txt)。此版本作为 GitHub Latest 发布。
 
 **解压整个 ZIP 后运行其中的 `WeChatFileDock.exe`**，不需要安装程序，也不要把 EXE 单独移出目录。退出应用后，可以移动或删除解压目录；默认应用数据与已归档文件保存在独立位置，不会随解压目录一起删除。
 

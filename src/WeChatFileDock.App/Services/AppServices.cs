@@ -48,109 +48,142 @@ public sealed class AppServices : IAsyncDisposable
     public async Task ApplyAsync(DockSettings settings)
     {
         await _lifecycle.WaitAsync();
+        try { await ApplyCoreAsync(settings); }
+        finally { _lifecycle.Release(); }
+    }
+    public async Task<bool> TryAutoConfigureAsync(Func<Task<IReadOnlyList<SourceFolder>>>? discover = null)
+    {
+        await _lifecycle.WaitAsync();
         try
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            var enabled = settings.Sources.Where(s => s.Enabled).ToList();
-            if (enabled.Count == 0) throw new InvalidOperationException("请至少选择一个来源目录。");
-            await using (var validation = new ArchiveEngine(Store, settings.ArchiveRoot, enabled, settings.Categories)) { }
-            settings.Sources = (await Store.ResolveSourcesAsync(settings.Sources, Settings.Sources)).ToList();
-            var previousSettings = Settings;
-            var previousEngine = Engine;
-            var previousStatus = _status;
-            var wasRunning = previousEngine?.IsRunning == true;
-            var wasPaused = previousEngine?.IsPaused == true;
-            var placementAtSnapshot = PlacementOf(previousSettings);
-            var snapshot = SettingsStore.CaptureSnapshot();
-
-            // A read-only file, full disk or failed atomic replacement must leave the
-            // currently running monitor untouched. Only switch engines after this succeeds.
-            // SettingsWindow has no geometry inputs. Its candidate may already be
-            // stale after the lifecycle/source-resolution awaits; the live dock wins.
-            CopyPlacement(previousSettings, settings);
-            SettingsStore.Save(settings);
-            try
+            // Only a fresh configuration is eligible. Existing manual choices,
+            // including deliberately unchecked sources, belong to the user.
+            if (_disposed || !IsInitialized || Settings.SetupComplete || Settings.Sources.Count != 0) return false;
+            var found = await (discover?.Invoke() ?? new DiscoveryService().DiscoverAsync());
+            var sources = found.Where(source => source.Enabled).ToList();
+            if (sources.Count == 0) return false;
+            var current = Settings;
+            var settings = new DockSettings
             {
-                if (previousEngine is not null) await DisposeEngineAsync(previousEngine);
-                Engine = null;
-                await RestartEngineAsync(settings, wasPaused);
-
-                // Window placement can be saved while startup awaits a baseline scan.
-                // Merge only its live geometry, then persist and publish without an
-                // await in between. Other fields still come from the new configuration.
-                CopyPlacement(previousSettings, settings);
-                SettingsStore.Save(settings);
-                Settings = settings;
-            }
-            catch (Exception applyError)
-            {
-                var rollbackErrors = new List<Exception>();
-                var failedEngine = Engine;
-                Engine = null;
-                // A predecessor whose Dispose failed is already stopped and its
-                // failed snapshot was captured. Do not count that same task twice.
-                if (failedEngine is not null && !ReferenceEquals(failedEngine, previousEngine))
-                {
-                    try { await DisposeEngineAsync(failedEngine); }
-                    catch (Exception cleanupError) { rollbackErrors.Add(cleanupError); }
-                }
-                Settings = previousSettings;
-                try
-                {
-                    // A placement save made during the transaction is independent
-                    // of the failed configuration. Preserve it on the old settings.
-                    // With no geometry change, retain the original byte-for-byte (or
-                    // absent-file) rollback semantics instead of reserializing.
-                    if (PlacementOf(previousSettings) != placementAtSnapshot) SettingsStore.Save(previousSettings);
-                    else SettingsStore.RestoreSnapshot(snapshot);
-                }
-                catch (Exception restoreError) { rollbackErrors.Add(restoreError); }
-
-                if (previousEngine is not null)
-                {
-                    try
-                    {
-                        if (wasRunning) await RestartEngineAsync(previousSettings, wasPaused);
-                        else
-                        {
-                            // A cancelled first baseline was intentionally not monitoring.
-                            Engine = CreateEngine(previousSettings);
-                            var accepted = AcceptPendingReviews(Engine);
-                            // This deliberately unstarted engine is now the carrier;
-                            // Core saves its accepted snapshot even without Start.
-                            ReleaseAcceptedReviews(accepted);
-                            if (wasPaused) Engine.Pause();
-                        }
-                    }
-                    catch (Exception restartError)
-                    {
-                        rollbackErrors.Add(restartError);
-                        var recoveryEngine = Engine;
-                        Engine = null;
-                        if (recoveryEngine is not null)
-                        {
-                            try { await DisposeEngineAsync(recoveryEngine); }
-                            catch (Exception cleanupError) { rollbackErrors.Add(cleanupError); }
-                        }
-                    }
-                }
-                Status = rollbackErrors.Count == 0
-                    ? wasRunning ? (wasPaused ? "新设置未能应用，原配置已恢复，归档保持暂停。" : "新设置未能应用，已恢复原配置并继续监控。") : previousStatus
-                    : "新设置未能应用，恢复原配置时也遇到问题，请查看诊断日志。";
-                Diagnostics.Write("Applying settings failed; previous configuration recovery attempted", applyError);
-                if (rollbackErrors.Count > 0)
-                {
-                    var failure = new AggregateException("设置应用失败，原配置或监控未能完整恢复。请查看诊断日志。", new[] { applyError }.Concat(rollbackErrors));
-                    Diagnostics.Write("Settings rollback incomplete", failure);
-                    Changed?.Invoke(this, EventArgs.Empty);
-                    throw failure;
-                }
-                Changed?.Invoke(this, EventArgs.Empty);
-                throw;
-            }
-            SettingsChanged?.Invoke(this, EventArgs.Empty);
+                SetupComplete = true, Sources = sources, ArchiveRoot = current.ArchiveRoot,
+                Categories = current.Categories.ToList(), ImportExisting = current.ImportExisting,
+                Transparency = current.Transparency, AlwaysOnTop = current.AlwaysOnTop,
+                ShowOnLaunch = current.ShowOnLaunch, RunAtLogin = current.RunAtLogin,
+                X = current.X, Y = current.Y, Width = current.Width, Height = current.Height
+            };
+            // Reuse the settings transaction without re-entering the lifecycle
+            // lock. A concurrent manual save will run after this transaction.
+            await ApplyCoreAsync(settings);
+            return Engine?.IsRunning == true;
+        }
+        catch (Exception error)
+        {
+            Diagnostics.Write("Automatic source configuration failed; manual setup remains available", error);
+            return false;
         }
         finally { _lifecycle.Release(); }
+    }
+    private async Task ApplyCoreAsync(DockSettings settings)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var enabled = settings.Sources.Where(s => s.Enabled).ToList();
+        if (enabled.Count == 0) throw new InvalidOperationException("请至少选择一个来源目录。");
+        await using (var validation = new ArchiveEngine(Store, settings.ArchiveRoot, enabled, settings.Categories)) { }
+        settings.Sources = (await Store.ResolveSourcesAsync(settings.Sources, Settings.Sources)).ToList();
+        var previousSettings = Settings;
+        var previousEngine = Engine;
+        var previousStatus = _status;
+        var wasRunning = previousEngine?.IsRunning == true;
+        var wasPaused = previousEngine?.IsPaused == true;
+        var placementAtSnapshot = PlacementOf(previousSettings);
+        var snapshot = SettingsStore.CaptureSnapshot();
+
+        // A read-only file, full disk or failed atomic replacement must leave the
+        // currently running monitor untouched. Only switch engines after this succeeds.
+        // SettingsWindow has no geometry inputs. Its candidate may already be
+        // stale after the lifecycle/source-resolution awaits; the live dock wins.
+        CopyPlacement(previousSettings, settings);
+        SettingsStore.Save(settings);
+        try
+        {
+            if (previousEngine is not null) await DisposeEngineAsync(previousEngine);
+            Engine = null;
+            await RestartEngineAsync(settings, wasPaused);
+
+            // Window placement can be saved while startup awaits a baseline scan.
+            // Merge only its live geometry, then persist and publish without an
+            // await in between. Other fields still come from the new configuration.
+            CopyPlacement(previousSettings, settings);
+            SettingsStore.Save(settings);
+            Settings = settings;
+        }
+        catch (Exception applyError)
+        {
+            var rollbackErrors = new List<Exception>();
+            var failedEngine = Engine;
+            Engine = null;
+            // A predecessor whose Dispose failed is already stopped and its
+            // failed snapshot was captured. Do not count that same task twice.
+            if (failedEngine is not null && !ReferenceEquals(failedEngine, previousEngine))
+            {
+                try { await DisposeEngineAsync(failedEngine); }
+                catch (Exception cleanupError) { rollbackErrors.Add(cleanupError); }
+            }
+            Settings = previousSettings;
+            try
+            {
+                // A placement save made during the transaction is independent
+                // of the failed configuration. Preserve it on the old settings.
+                // With no geometry change, retain the original byte-for-byte (or
+                // absent-file) rollback semantics instead of reserializing.
+                if (PlacementOf(previousSettings) != placementAtSnapshot) SettingsStore.Save(previousSettings);
+                else SettingsStore.RestoreSnapshot(snapshot);
+            }
+            catch (Exception restoreError) { rollbackErrors.Add(restoreError); }
+
+            if (previousEngine is not null)
+            {
+                try
+                {
+                    if (wasRunning) await RestartEngineAsync(previousSettings, wasPaused);
+                    else
+                    {
+                        // A cancelled first baseline was intentionally not monitoring.
+                        Engine = CreateEngine(previousSettings);
+                        var accepted = AcceptPendingReviews(Engine);
+                        // This deliberately unstarted engine is now the carrier;
+                        // Core saves its accepted snapshot even without Start.
+                        ReleaseAcceptedReviews(accepted);
+                        if (wasPaused) Engine.Pause();
+                    }
+                }
+                catch (Exception restartError)
+                {
+                    rollbackErrors.Add(restartError);
+                    var recoveryEngine = Engine;
+                    Engine = null;
+                    if (recoveryEngine is not null)
+                    {
+                        try { await DisposeEngineAsync(recoveryEngine); }
+                        catch (Exception cleanupError) { rollbackErrors.Add(cleanupError); }
+                    }
+                }
+            }
+            Status = rollbackErrors.Count == 0
+                ? wasRunning ? (wasPaused ? "新设置未能应用，原配置已恢复，归档保持暂停。" : "新设置未能应用，已恢复原配置并继续监控。") : previousStatus
+                : "新设置未能应用，恢复原配置时也遇到问题，请查看诊断日志。";
+            Diagnostics.Write("Applying settings failed; previous configuration recovery attempted", applyError);
+            if (rollbackErrors.Count > 0)
+            {
+                var failure = new AggregateException("设置应用失败，原配置或监控未能完整恢复。请查看诊断日志。", new[] { applyError }.Concat(rollbackErrors));
+                Diagnostics.Write("Settings rollback incomplete", failure);
+                Changed?.Invoke(this, EventArgs.Empty);
+                throw failure;
+            }
+            Changed?.Invoke(this, EventArgs.Empty);
+            throw;
+        }
+        SettingsChanged?.Invoke(this, EventArgs.Empty);
     }
     private static (int? X, int? Y, int Width, int Height) PlacementOf(DockSettings settings)
         => (settings.X, settings.Y, settings.Width, settings.Height);

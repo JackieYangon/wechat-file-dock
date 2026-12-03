@@ -7,7 +7,7 @@
 <p align="center"><b>Keep received files close.</b><br />When a file reaches your computer, the dock keeps a copy. Find it, then drag it into your chat.</p>
 
 <p align="center">
-  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.5"><img src="https://img.shields.io/badge/Version-v0.1.5_Latest-555555?style=flat-square" alt="v0.1.5 Latest" /></a>
+  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.6"><img src="https://img.shields.io/badge/Version-v0.1.6_Latest-555555?style=flat-square" alt="v0.1.6 Latest" /></a>
   <img src="https://img.shields.io/badge/Target-Windows_11_x64-555555?style=flat-square" alt="Windows 11 x64 target" />
   <img src="https://img.shields.io/badge/.NET-10_LTS-555555?style=flat-square" alt=".NET 10 LTS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License" /></a>
@@ -31,7 +31,7 @@ WeChat File Dock does one simple thing: **after an attachment downloads to your 
 | What you need | How the dock helps |
 | --- | --- |
 | Reopen a proposal days later | Keep a copy that no longer depends on WeChat's source folder |
-| Find a recently received document, image, or video | Search names and filter by type, source, and archive date |
+| Find a recently received document, image, or video | Search names and filter by category, format such as PDF or MP4, source, and archive date |
 | Hand the file to a colleague again | Drag a real file from the dock, or copy the file and paste |
 | Stay focused on your work | Hide the dock while archiving continues; new files do not steal focus |
 
@@ -39,10 +39,12 @@ The app works locally. It does not read chat databases, upload files, or send me
 
 ## Four steps to get started
 
-1. **Discover.** On first launch, look for common WeChat data folders and show candidate paths with their detection basis.
-2. **Confirm.** Select which folders to watch, including separate account folders. Add a custom location manually, or rediscover and remove sources later.
-3. **Choose.** Select an independent archive folder and file types, and decide whether to import existing files. Source and archive paths cannot be equal or nested.
-4. **Start.** Once a file is stable, copy, verify, and index it. Search the dock, double-click to open, or drag a file into another app.
+1. **Open.** Extract the entire ZIP and run `WeChatFileDock.exe`.
+2. **Connect automatically.** On first use, read WeChat's storage-location configuration, then check default data folders. Archiving starts when attachment folders are found; choose a folder manually if detection fails.
+3. **Adjust if needed.** Settings show connected account attachment folders and let you change the archive location, file categories, and existing-file import. Existing manual choices are preserved.
+4. **Find and reuse.** Stable files are copied, verified, and indexed. Filter by category and format, double-click to open, or copy into another app.
+
+For modern WeChat, the app detects `file`, `video`, and `attach` under `xwechat_files\<account>\msg`, including month folders and deeper attachment directories. There is no need to add each month separately. WeChat's installation directory and file storage location can be different.
 
 **Files are copied to an independent archive. Clearing WeChat records or quitting WeChat does not remove archived copies.** Files deleted before archiving completes cannot be recovered.
 
@@ -50,7 +52,7 @@ The app works locally. It does not read chat databases, upload files, or send me
 
 ### A small file shelf on your desktop
 
-The floating dock uses black, white, and gray controls with a Windows Desktop Acrylic background. Search, switch categories, pin, move, and resize it. Background transparency changes the material only; text and thumbnails stay clear. A readable background takes over when transparency is disabled, high contrast is active, or the material is unavailable.
+The floating dock uses black, white, and gray controls with a Windows Desktop Acrylic background. Search, switch categories, pin, move, and resize it. Format filters include PDF, DOC, DOCX, XLSX, and PPTX for documents, and MP4, AVI, and MKV for videos. Choose All formats to show every format again. Background transparency changes the material only; text and thumbnails stay clear. A readable background takes over when transparency is disabled, high contrast is active, or the material is unavailable.
 
 ### Double-click to open, drag to reuse
 
@@ -75,7 +77,7 @@ Right-click the tray icon to show or hide the dock, open file management or the 
 
 ## Get and run the app
 
-Download the [v0.1.5 portable ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.5/WeChatFileDock-v0.1.5-win-x64.zip), or visit the [Release page](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.5) for notes and the [SHA256 checksum list](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.5/SHA256SUMS.txt). This version is published as GitHub Latest.
+Download the [v0.1.6 portable ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.6/WeChatFileDock-v0.1.6-win-x64.zip), or visit the [Release page](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.6) for notes and the [SHA256 checksum list](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.6/SHA256SUMS.txt). This version is published as GitHub Latest.
 
 **Extract the entire ZIP and run `WeChatFileDock.exe` inside it.** No installer is required. Do not move the EXE away from its dependencies. After exiting the app, you can move or delete the extracted program folder; default app data and archived files are stored separately and are retained.
 
