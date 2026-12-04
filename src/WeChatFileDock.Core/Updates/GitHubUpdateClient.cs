@@ -14,6 +14,8 @@ public sealed class GitHubUpdateClient
 {
     private const string Repository = "JackieYangon/wechat-file-dock";
     private const string ApiRoot = "https://api.github.com/repos/" + Repository + "/releases";
+    private const string ManifestUrl = "https://github.com/" + Repository + "/releases/latest/download/update.json";
+    private const int MaximumManifestBytes = 256 * 1024;
     private const long MaximumPackageBytes = 512L * 1024 * 1024;
     private const int MaximumMetadataBytes = 8 * 1024 * 1024;
     private const int MaximumReleasePages = 20;
@@ -32,6 +34,12 @@ public sealed class GitHubUpdateClient
         timeout.CancelAfter(TimeSpan.FromSeconds(45));
         try
         {
+            // The release asset is served outside the anonymous REST API quota.
+            // Only genuinely missing manifests use the older release API protocol.
+            var manifestResult = await ReadReleaseManifestAsync(timeout.Token);
+            using (var manifest = manifestResult.Document)
+                if (manifest is not null) return ParseReleaseManifest(manifest.RootElement, manifestResult.RedirectTag, currentVersion);
+
             using var latest = await ReadMetadataAsync(new Uri(ApiRoot + "/latest"), allowMissing: true, timeout.Token);
             if (latest is null) return null;
             var root = latest.RootElement;
@@ -81,6 +89,97 @@ public sealed class GitHubUpdateClient
         { throw new IOException("无法连接 GitHub 检查更新，请检查网络后重试。", error); }
         catch (JsonException error)
         { throw new InvalidDataException("GitHub 更新信息格式无效。", error); }
+    }
+
+    private async Task<(JsonDocument? Document, string? RedirectTag)> ReadReleaseManifestAsync(CancellationToken token)
+    {
+        var initial = new Uri(ManifestUrl);
+        var uri = initial;
+        string? releaseTag = null;
+        for (var redirect = 0; redirect <= 5; redirect++)
+        {
+            using var request = Request(uri, metadata: true);
+            using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            // Every redirect must be inspected. An injected client must not silently
+            // bypass the repository/path checks by following its own redirects.
+            if (response.RequestMessage?.RequestUri is { } finalUri && finalUri != uri)
+                throw new InvalidDataException("更新清单被自动重定向，无法确认官方发布来源。");
+            if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone) return (null, null);
+            if (IsRedirect(response.StatusCode))
+            {
+                var location = response.Headers.Location;
+                if (location is null) throw new InvalidDataException("更新清单重定向缺少地址。");
+                var next = location.IsAbsoluteUri ? location : new Uri(uri, location);
+                if (TryManifestReleaseUri(next, out var tag))
+                {
+                    if (releaseTag is not null && releaseTag != tag) throw new InvalidDataException("更新清单重定向到了不同版本。");
+                    releaseTag = tag;
+                }
+                else if (!IsAssetCdn(next))
+                    throw new InvalidDataException("更新清单重定向到了非预期的 GitHub 发布地址。");
+                uri = next;
+                continue;
+            }
+            EnsureOk(response);
+            return (await ReadJsonAsync(response, MaximumManifestBytes, token), releaseTag);
+        }
+        throw new InvalidDataException("更新清单重定向次数过多。");
+    }
+
+    private static UpdateRelease? ParseReleaseManifest(JsonElement root, string? redirectedTag, Version currentVersion)
+    {
+        RequireProperties(root, "schemaVersion", "repository", "channel", "version", "tag", "asset", "stableVersions");
+        if (root.GetProperty("schemaVersion").ValueKind != JsonValueKind.Number ||
+            !root.GetProperty("schemaVersion").TryGetInt32(out var schema) || schema != 1 ||
+            GetString(root, "repository") != Repository || GetString(root, "channel") != "stable")
+            throw new InvalidDataException("更新清单的格式、仓库或发布渠道无效。");
+        var tag = GetString(root, "tag");
+        var versionText = GetString(root, "version");
+        if (!TryVersion(tag, out var version) || tag != "v" + versionText || (redirectedTag is not null && tag != redirectedTag))
+            throw new InvalidDataException("更新清单的版本与正式发布不一致。");
+
+        var asset = root.GetProperty("asset");
+        RequireProperties(asset, "name", "size", "sha256");
+        if (GetString(asset, "name") != PackageName(tag!) || asset.GetProperty("size").ValueKind != JsonValueKind.Number ||
+            !asset.GetProperty("size").TryGetInt64(out var size) || size <= 0 || size > MaximumPackageBytes ||
+            !ValidHash(GetString(asset, "sha256")))
+            throw new InvalidDataException("更新清单的 ZIP 名称、大小或 SHA256 无效。");
+
+        var history = root.GetProperty("stableVersions");
+        if (history.ValueKind != JsonValueKind.Array || history.GetArrayLength() is 0 or > 10_000)
+            throw new InvalidDataException("更新清单的正式版本历史无效。");
+        var versions = new HashSet<Version>();
+        foreach (var entry in history.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.String || !TryVersion(entry.GetString(), out var listed))
+                throw new InvalidDataException("更新清单包含非正式版本。");
+            versions.Add(Comparable(listed));
+        }
+        if (!versions.Contains(Comparable(version))) throw new InvalidDataException("更新清单缺少当前正式版的历史记录。");
+        if (Comparable(version) <= Comparable(currentVersion)) return null;
+        return new UpdateRelease(version, tag!, PageUri(tag!), DownloadUri(tag!), size,
+            GetString(asset, "sha256")!.ToLowerInvariant(), versions.Count(listed => listed > Comparable(currentVersion) && listed <= Comparable(version)));
+    }
+
+    private static void RequireProperties(JsonElement value, params string[] properties)
+    {
+        if (value.ValueKind != JsonValueKind.Object) throw new InvalidDataException("更新清单中的对象格式无效。");
+        var expected = new HashSet<string>(properties, StringComparer.Ordinal);
+        foreach (var property in value.EnumerateObject())
+            if (!expected.Remove(property.Name)) throw new InvalidDataException("更新清单包含未知或重复字段。");
+        if (expected.Count != 0) throw new InvalidDataException("更新清单缺少必需字段。");
+    }
+
+    private static bool TryManifestReleaseUri(Uri uri, out string tag)
+    {
+        const string prefix = "https://github.com/" + Repository + "/releases/download/";
+        tag = "";
+        if (!uri.IsAbsoluteUri || !uri.AbsoluteUri.StartsWith(prefix, StringComparison.Ordinal) ||
+            !uri.AbsoluteUri.EndsWith("/update.json", StringComparison.Ordinal)) return false;
+        var candidate = uri.AbsoluteUri[prefix.Length..^"/update.json".Length];
+        if (!TryVersion(candidate, out _) || uri.AbsoluteUri != prefix + candidate + "/update.json") return false;
+        tag = candidate;
+        return true;
     }
 
     public async Task<string> DownloadAsync(UpdateRelease release, string workDirectory,
@@ -152,14 +251,19 @@ public sealed class GitHubUpdateClient
 
     private async Task<JsonDocument?> ReadMetadataAsync(Uri uri, bool allowMissing, CancellationToken token)
     {
-        using var request = Request(uri, metadata: true);
+        using var request = Request(uri, metadata: true, api: true);
         using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         // Also catches unexpected automatic redirects on a caller-supplied HttpClient.
         if (response.RequestMessage?.RequestUri is { } finalUri && finalUri != uri)
             throw new InvalidDataException("更新信息被重定向到非预期地址。");
-        if (allowMissing && response.StatusCode == HttpStatusCode.NotFound) return null;
+        if (allowMissing && response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone) return null;
         EnsureOk(response);
-        if (response.Content.Headers.ContentLength > MaximumMetadataBytes)
+        return await ReadJsonAsync(response, MaximumMetadataBytes, token);
+    }
+
+    private static async Task<JsonDocument> ReadJsonAsync(HttpResponseMessage response, int maximumBytes, CancellationToken token)
+    {
+        if (response.Content.Headers.ContentLength > maximumBytes)
             throw new InvalidDataException("GitHub 更新信息超过大小限制。");
         await using var input = await response.Content.ReadAsStreamAsync(token);
         using var content = new MemoryStream();
@@ -167,7 +271,7 @@ public sealed class GitHubUpdateClient
         int length;
         while ((length = await input.ReadAsync(buffer, token)) != 0)
         {
-            if (content.Length + length > MaximumMetadataBytes)
+            if (content.Length + length > maximumBytes)
                 throw new InvalidDataException("GitHub 更新信息超过大小限制。");
             content.Write(buffer, 0, length);
         }
@@ -185,8 +289,7 @@ public sealed class GitHubUpdateClient
             {
                 if (response.RequestMessage?.RequestUri is { } finalUri && finalUri != initial && !IsAssetCdn(finalUri))
                     throw new InvalidDataException("更新下载被重定向到非 GitHub 地址。");
-                if (response.StatusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Redirect or
-                    HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect)
+                if (IsRedirect(response.StatusCode))
                 {
                     var location = response.Headers.Location;
                     if (location is null) throw new InvalidDataException("更新下载重定向缺少地址。");
@@ -205,12 +308,12 @@ public sealed class GitHubUpdateClient
         throw new InvalidDataException("更新下载重定向次数过多。");
     }
 
-    private static HttpRequestMessage Request(Uri uri, bool metadata)
+    private static HttpRequestMessage Request(Uri uri, bool metadata, bool api = false)
     {
         var request = new HttpRequestMessage(HttpMethod.Get, uri);
         request.Headers.UserAgent.ParseAdd("WeChatFileDock-Update/1.0");
-        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(metadata ? "application/vnd.github+json" : "application/octet-stream"));
-        if (metadata) request.Headers.Add("X-GitHub-Api-Version", "2026-03-10");
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(api ? "application/vnd.github+json" : metadata ? "application/json" : "application/octet-stream"));
+        if (api) request.Headers.Add("X-GitHub-Api-Version", "2026-03-10");
         return request;
     }
 
@@ -218,10 +321,13 @@ public sealed class GitHubUpdateClient
     {
         if (response.StatusCode == HttpStatusCode.OK) return;
         var message = response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests
-            ? "GitHub 暂时限制了更新请求，请稍后重试。"
+            ? "GitHub 暂时限制或拒绝了更新请求。请稍后重试，也可从官方发布页面下载免安装 ZIP。"
             : $"GitHub 更新请求失败（HTTP {(int)response.StatusCode}）。";
         throw new IOException(message);
     }
+
+    private static bool IsRedirect(HttpStatusCode status) => status is HttpStatusCode.MovedPermanently or HttpStatusCode.Redirect or
+        HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect;
 
     private static void ValidateRelease(UpdateRelease release)
     {

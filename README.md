@@ -7,7 +7,7 @@
 <p align="center"><b>收到的文件，留在手边。</b><br />电脑收到一份，文件坞留下一份。找到文件，拖进聊天框。</p>
 
 <p align="center">
-  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.7"><img src="https://img.shields.io/badge/版本-v0.1.7_Latest-555555?style=flat-square" alt="v0.1.7 Latest" /></a>
+  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.8"><img src="https://img.shields.io/badge/版本-v0.1.8_Latest-555555?style=flat-square" alt="v0.1.8 Latest" /></a>
   <img src="https://img.shields.io/badge/目标-Windows_11_x64-555555?style=flat-square" alt="目标 Windows 11 x64" />
   <img src="https://img.shields.io/badge/.NET-10_LTS-555555?style=flat-square" alt=".NET 10 LTS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License" /></a>
@@ -77,13 +77,13 @@
 
 ## 获取和运行
 
-下载 [v0.1.7 免安装 ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.7/WeChatFileDock-v0.1.7-win-x64.zip)，或到 [Release 页面](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.7) 查看说明与 [SHA256 校验清单](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.7/SHA256SUMS.txt)。此版本作为 GitHub Latest 发布。
+下载 [v0.1.8 免安装 ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.8/WeChatFileDock-v0.1.8-win-x64.zip)，或到 [Release 页面](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.8) 查看说明与 [SHA256 校验清单](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.8/SHA256SUMS.txt)。此版本作为 GitHub Latest 发布。
 
 **解压整个 ZIP 后运行其中的 `WeChatFileDock.exe`**，不需要安装程序，也不要把 EXE 单独移出目录。退出应用后，可以移动或删除解压目录；默认应用数据与已归档文件保存在独立位置，不会随解压目录一起删除。
 
 在设置的“软件更新”中可手动检查新版本，也可开关每天自动检查。自动检查发现落后至少 3 个正式版本时会提醒，同一版本不会反复弹窗。**只有点击“下载并重启更新”后才会下载和更新**；选择“稍后”可继续使用当前版本。更新会保留设置与归档，完成后重新打开程序。检查更新需要连接 GitHub；网络不可用时可稍后重试。
 
-v0.1.6 及更早版本需要先手动下载新版 ZIP，之后即可使用应用内更新。
+v0.1.6 及更早版本需要先手动下载新版 ZIP，之后即可使用应用内更新。旧版若提示“GitHub 暂时限制了更新请求”，也请手动升级一次：退出旧程序，将新版完整解压到新的程序文件夹运行，默认配置和归档会继续保留。新版已修复这一检查失败问题。
 
 开发者可在 Windows 上从源码构建：
 
@@ -108,7 +108,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 | 归档目录 | 实际文件副本，脱离软件也可以打开 |
 | 滚动日志 | 排查权限、磁盘与监听故障；不记录文件正文或图片内容 |
 
-归档文件按来源、类别和年月组织。同名而内容不同的文件分别保留。源文件被删除不会同步删除副本；默认不自动清理归档。修改归档位置只影响之后的归档，不会自动搬走既有副本。备份时请同时保存文件副本、设置与索引。
+归档文件按来源、类别和年月组织。同名而内容不同的文件分别保留。源文件被删除不会同步删除副本；默认不自动清理归档。**修改归档位置并保存后，软件会把已登记的历史副本一并迁移到新位置。** 迁移期间显示进度，验证新副本后才清理旧副本；请保持原磁盘连接并预留足够空间。旧版本曾分散保存的副本，也可通过在设置中保存所选归档位置统一迁移。备份时请同时保存文件副本、设置与索引。
 
 界面中的时间为归档时间或文件修改时间，**不是微信消息发送时间**。目录存在只代表候选来源，不代表该账号正在登录。
 

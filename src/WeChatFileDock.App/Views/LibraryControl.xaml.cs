@@ -146,12 +146,13 @@ public sealed partial class LibraryControl : UserControl
     private async void DeleteClicked(object sender, RoutedEventArgs e)
     {
         if (_services is null || IsDragging) return;
+        if (_services.IsMigrating) { ShowMessage("正在迁移归档，请完成后再删除副本。"); return; }
         var rows = Selected();
         if (rows.Count == 0) { ShowMessage("请先选择文件。"); return; }
         var dialog = new ContentDialog { XamlRoot = XamlRoot, Title = "删除归档副本？", Content = $"将删除选中的 {rows.Count} 个归档记录及其副本，微信源文件不会被修改。指向同一物理副本的其他记录也会一并移除。同一来源文件将被忽略，直到在设置中点击“重新导入已忽略文件”。", PrimaryButtonText = "删除副本", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-        try { foreach (var row in rows) await _services.Store.DeleteAsync(row.Id); FileList.SelectedItems.Clear(); await RefreshAsync(); ShowMessage("已删除归档副本，来源文件保持不变。"); }
-        catch (Exception ex) { ShowMessage("删除未完成，请查看日志后重试。"); Diagnostics.Write("Delete archive failed", ex); }
+        try { await _services.DeleteArchivesAsync(rows.Select(row => row.Id)); FileList.SelectedItems.Clear(); await RefreshAsync(); ShowMessage("已删除归档副本，来源文件保持不变。"); }
+        catch (Exception ex) { ShowMessage(ex is InvalidOperationException ? ex.Message : "删除未完成，请查看日志后重试。"); Diagnostics.Write("Delete archive failed", ex); }
     }
     private async void ListKeyDown(object sender, KeyRoutedEventArgs e)
     {

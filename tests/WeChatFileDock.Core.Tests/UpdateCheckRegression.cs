@@ -8,7 +8,158 @@ internal static class UpdateCheckRegression
 {
     private const string Repository = "https://github.com/JackieYangon/wechat-file-dock";
     private const string Api = "https://api.github.com/repos/JackieYangon/wechat-file-dock/releases";
+    private const string ManifestAddress = Repository + "/releases/latest/download/update.json";
     private static readonly byte[] Package = Encoding.UTF8.GetBytes("PK\u0003\u0004 synthetic update fixture; no application is launched.");
+
+    public static async Task ManifestCheckAvoidsAnonymousApi()
+    {
+        foreach (var (current, count) in new[] { (new Version(0, 1, 5), 3), (new Version(0, 1, 6), 2),
+            (new Version(0, 1, 7), 1), (new Version(0, 1, 8, 0), 0), (new Version(1, 0, 0), 0) })
+        {
+            using var handler = new FakeHandler((request, _) =>
+            {
+                Require(request.RequestUri!.AbsoluteUri == ManifestAddress, "A manifest check used the API quota or downloaded package content.");
+                Require(request.Headers.Authorization is null && !request.Headers.Contains("X-GitHub-Api-Version"),
+                    "A public release manifest required credentials or API headers.");
+                return Task.FromResult(Json(Manifest("v0.1.8", "v0.1.5", "v0.1.6", "v0.1.7", "v0.1.8", "v0.1.8.0", "v9.0.0")));
+            });
+            using var http = new HttpClient(handler);
+            var update = await new GitHubUpdateClient(http).CheckAsync(current);
+            Require(count == 0 ? update is null : update is { Tag: "v0.1.8" } && update.NewerReleaseCount == count,
+                "Manifest stable history lost deduplication, the three-release threshold, or the Latest ceiling.");
+            if (update is not null)
+                Require(update.DownloadUri.AbsoluteUri == Download("v0.1.8") && update.Size == Package.Length && update.Sha256 == Hash(Package),
+                    "Manifest package metadata was not validated and preserved.");
+            Require(handler.Requests.Count == 1, "A successful manifest check issued an unnecessary follow-up request.");
+        }
+    }
+
+    public static async Task ManifestRedirectsStayInOfficialRelease()
+    {
+        const string tagged = Repository + "/releases/download/v0.1.8/update.json";
+        const string cdn = "https://release-assets.githubusercontent.com/github-production-release-asset/fixture/update.json?signature=fixture";
+        using (var handler = new FakeHandler((request, _) => Task.FromResult(request.RequestUri!.AbsoluteUri switch
+        {
+            ManifestAddress => Redirect("/JackieYangon/wechat-file-dock/releases/download/v0.1.8/update.json"),
+            tagged => Redirect(cdn),
+            cdn => Json(Manifest("v0.1.8", "v0.1.6", "v0.1.7", "v0.1.8")),
+            _ => throw new Exception("Manifest redirect escaped its approved metadata addresses.")
+        })))
+        using (var http = new HttpClient(handler))
+        {
+            var update = await new GitHubUpdateClient(http).CheckAsync(new Version(0, 1, 5));
+            Require(update is { NewerReleaseCount: 3, Tag: "v0.1.8" } && handler.Requests.Count == 3,
+                "Official Latest-to-tag-to-CDN manifest redirects did not work.");
+        }
+        foreach (var address in new[]
+        {
+            "https://evil.invalid/update.json", "http://release-assets.githubusercontent.com/update.json",
+            "https://release-assets.githubusercontent.com.evil.invalid/update.json", "https://user@release-assets.githubusercontent.com/update.json",
+            "https://release-assets.githubusercontent.com:444/update.json", "https://release-assets.githubusercontent.com/update.json#fragment",
+            Repository.Replace("JackieYangon", "another-owner") + "/releases/download/v0.1.8/update.json",
+            Repository + "/releases/download/v0.1.8/update.json?next=other", Download("v0.1.8"),
+            Repository + "/releases/download/v0.1.8-rc.1/update.json"
+        })
+        {
+            using var handler = new FakeHandler((_, _) => Task.FromResult(Redirect(address)));
+            using var http = new HttpClient(handler);
+            await Throws<InvalidDataException>(() => new GitHubUpdateClient(http).CheckAsync(new Version(0, 1, 5)));
+            Require(handler.Requests.Count == 1, "An unsafe manifest redirect was followed.");
+        }
+        using var mismatch = new FakeHandler((request, _) => Task.FromResult(request.RequestUri!.AbsoluteUri == ManifestAddress
+            ? Redirect(tagged) : Json(Manifest("v0.1.9", "v0.1.9"))));
+        using var mismatchHttp = new HttpClient(mismatch);
+        await Throws<InvalidDataException>(() => new GitHubUpdateClient(mismatchHttp).CheckAsync(new Version(0, 1, 5)));
+        Require(mismatch.Requests.Count == 2, "A mismatched redirect version triggered API fallback.");
+    }
+
+    public static async Task ManifestSchemaRejectsUntrustedFields()
+    {
+        var changes = new Action<Dictionary<string, object?>>[]
+        {
+            value => value["schemaVersion"] = 2, value => value["schemaVersion"] = "1",
+            value => value["repository"] = "another/repository", value => value["channel"] = "preview",
+            value => value["version"] = "0.1.9", value => value["tag"] = "v0.1.8-rc.1",
+            value => value["tag"] = "v0.01.8", value => value.Remove("version"),
+            value => value["downloadUrl"] = "https://evil.invalid/package.zip",
+            value => ManifestAsset(value)["name"] = "setup.exe", value => ManifestAsset(value)["name"] = "../WeChatFileDock-v0.1.8-win-x64.zip",
+            value => ManifestAsset(value)["size"] = 0, value => ManifestAsset(value)["size"] = "123",
+            value => ManifestAsset(value)["size"] = 512L * 1024 * 1024 + 1,
+            value => ManifestAsset(value)["sha256"] = new string('G', 64), value => ManifestAsset(value)["sha256"] = "short",
+            value => ManifestAsset(value)["url"] = Download("v0.1.9"), value => value["asset"] = "invalid",
+            value => value["stableVersions"] = new[] { "v0.1.7" }, value => value["stableVersions"] = Array.Empty<string>(),
+            value => value["stableVersions"] = new[] { "v0.1.8", "v0.2.0-beta.1" },
+            value => value["stableVersions"] = new object[] { "v0.1.8", 7 },
+            value => value["stableVersions"] = Enumerable.Repeat("v0.1.8", 10001).ToArray()
+        };
+        foreach (var change in changes)
+        {
+            var manifest = Manifest("v0.1.8", "v0.1.6", "v0.1.7", "v0.1.8"); change(manifest);
+            using var handler = new FakeHandler((_, _) => Task.FromResult(Json(manifest)));
+            using var http = new HttpClient(handler);
+            await Throws<InvalidDataException>(() => new GitHubUpdateClient(http).CheckAsync(new Version(0, 1, 5)));
+            Require(handler.Requests.Count == 1, "Invalid manifest data triggered extra HTTP activity.");
+        }
+        var duplicate = JsonSerializer.Serialize(Manifest("v0.1.8", "v0.1.8")).Replace("\"schemaVersion\":1", "\"schemaVersion\":1,\"schemaVersion\":1");
+        using var duplicateHandler = new FakeHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(duplicate) }));
+        using var duplicateHttp = new HttpClient(duplicateHandler);
+        await Throws<InvalidDataException>(() => new GitHubUpdateClient(duplicateHttp).CheckAsync(new Version(0, 1, 5)));
+    }
+
+    public static async Task OnlyMissingManifestUsesApiFallback()
+    {
+        foreach (var status in new[] { HttpStatusCode.NotFound, HttpStatusCode.Gone })
+        {
+            using var handler = new FakeHandler((request, _) => Task.FromResult(request.RequestUri!.AbsoluteUri switch
+            {
+                ManifestAddress => new HttpResponseMessage(status),
+                Api + "/latest" => Json(Release("v0.1.7")),
+                Api + "?per_page=100&page=1" => Json(new[] { Release("v0.1.5"), Release("v0.1.6"), Release("v0.1.7") }),
+                _ => throw new Exception("Compatibility fallback requested an unexpected address.")
+            }));
+            using var http = new HttpClient(handler);
+            Require(await new GitHubUpdateClient(http).CheckAsync(new Version(0, 1, 4)) is { Tag: "v0.1.7", NewerReleaseCount: 3 },
+                "A missing manifest did not use the compatible release API.");
+            Require(handler.Requests.Count == 3, "Missing-manifest compatibility used excessive requests.");
+        }
+        foreach (var status in new[] { HttpStatusCode.Forbidden, HttpStatusCode.TooManyRequests, HttpStatusCode.ServiceUnavailable })
+        {
+            using var handler = new FakeHandler((_, _) => Task.FromResult(new HttpResponseMessage(status)));
+            using var http = new HttpClient(handler);
+            var error = await Throws<IOException>(() => new GitHubUpdateClient(http).CheckAsync(new Version(0, 1, 5)));
+            Require(handler.Requests.Count == 1 && error.Message.Contains("GitHub"), "A manifest server failure consumed API quota or lost its readable error.");
+        }
+        using var limited = new FakeHandler((request, _) => Task.FromResult(new HttpResponseMessage(
+            request.RequestUri!.AbsoluteUri == ManifestAddress ? HttpStatusCode.NotFound : HttpStatusCode.Forbidden)));
+        using var limitedHttp = new HttpClient(limited);
+        var limitedError = await Throws<IOException>(() => new GitHubUpdateClient(limitedHttp).CheckAsync(new Version(0, 1, 5)));
+        Require(limited.Requests.Count == 2 && limitedError.Message.Contains("官方发布页面"), "API rate limiting retried or did not offer a readable fallback.");
+    }
+
+    public static async Task ManifestTransferIsBoundedAndCancelable()
+    {
+        foreach (bool announced in new[] { false, true })
+        {
+            using var handler = new FakeHandler((_, _) =>
+            {
+                var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(new string(' ', 256 * 1024 + 1)) };
+                if (!announced) response.Content.Headers.ContentLength = 1;
+                return Task.FromResult(response);
+            });
+            using var http = new HttpClient(handler);
+            await Throws<InvalidDataException>(() => new GitHubUpdateClient(http).CheckAsync(new Version(0, 1, 5)));
+            Require(handler.Requests.Count == 1, "Oversized manifest data reached API fallback.");
+        }
+        using var cancellation = new CancellationTokenSource();
+        using var cancelled = new FakeHandler((_, token) => { cancellation.Cancel(); token.ThrowIfCancellationRequested(); throw new Exception("Unreachable"); });
+        using var cancelledHttp = new HttpClient(cancelled);
+        await Throws<OperationCanceledException>(() => new GitHubUpdateClient(cancelledHttp).CheckAsync(new Version(0, 1, 5), cancellation.Token));
+        Require(cancelled.Requests.Count == 1, "Cancelled metadata check continued to another channel.");
+        using var loop = new FakeHandler((_, _) => Task.FromResult(Redirect(Repository + "/releases/download/v0.1.8/update.json")));
+        using var loopHttp = new HttpClient(loop);
+        await Throws<InvalidDataException>(() => new GitHubUpdateClient(loopHttp).CheckAsync(new Version(0, 1, 5)));
+        Require(loop.Requests.Count == 6, "Manifest redirects were not bounded.");
+    }
 
     public static async Task LatestCheckNeverDownloads()
     {
@@ -18,10 +169,11 @@ internal static class UpdateCheckRegression
             {
                 Require(request.RequestUri!.AbsoluteUri == Api + "/latest", "An up-to-date check requested more than Latest metadata.");
                 return Task.FromResult(Json(Release("v0.1.6")));
-            });
+            }, apiFallback: true);
             using var http = new HttpClient(handler);
             Require(await new GitHubUpdateClient(http).CheckAsync(current) is null, "Equal or older Latest was offered as an update.");
-            Require(handler.Requests.Count == 1, "An up-to-date check issued additional requests.");
+            Require(handler.Requests.Count == 2 && handler.Requests[0].AbsoluteUri == ManifestAddress,
+                "An up-to-date compatibility check did not first try the release manifest.");
         }
         using var missingHandler = new FakeHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)));
         using var missingHttp = new HttpClient(missingHandler);
@@ -43,14 +195,14 @@ internal static class UpdateCheckRegression
             Api + "?per_page=100&page=1" => Json(first),
             Api + "?per_page=100&page=2" => Json(second),
             _ => throw new Exception("Update check attempted a download or followed an unapproved metadata URL.")
-        }));
+        }), apiFallback: true);
         using var http = new HttpClient(handler);
         var update = await new GitHubUpdateClient(http).CheckAsync(new Version(0, 1, 6));
         Require(update is { Tag: "v0.1.10", NewerReleaseCount: 3 } && update.Version == new Version(0, 1, 10),
             "Stable version comparison, Latest cap, pagination, preview exclusion, or deduplication is incorrect.");
         Require(update!.DownloadUri.AbsoluteUri == Download("v0.1.10") && update.Size == Package.Length && update.Sha256 == Hash(Package),
             "The selected update did not preserve validated package metadata.");
-        Require(handler.Requests.Count == 3 && handler.Requests.All(uri => uri.Host == "api.github.com"),
+        Require(handler.Requests.Count == 4 && handler.Requests.All(uri => uri.Host == "api.github.com" || uri.AbsoluteUri == ManifestAddress),
             "Checking metadata downloaded package content.");
     }
 
@@ -83,7 +235,7 @@ internal static class UpdateCheckRegression
             {
                 Require(request.RequestUri!.AbsoluteUri == Api + "/latest", "Invalid metadata triggered extra network activity.");
                 return Task.FromResult(Json(release));
-            });
+            }, apiFallback: true);
             using var http = new HttpClient(handler);
             await Throws<InvalidDataException>(() => new GitHubUpdateClient(http).CheckAsync(new Version(0, 1, 6)));
         }
@@ -217,6 +369,16 @@ internal static class UpdateCheckRegression
         } }
     };
     private static Dictionary<string, object?> Asset(Dictionary<string, object?> release) => ((Dictionary<string, object?>[])release["assets"]!)[0];
+    private static Dictionary<string, object?> Manifest(string tag, params string[] history) => new()
+    {
+        ["schemaVersion"] = 1, ["repository"] = "JackieYangon/wechat-file-dock", ["channel"] = "stable",
+        ["version"] = tag[1..], ["tag"] = tag,
+        ["asset"] = new Dictionary<string, object?> { ["name"] = "WeChatFileDock-" + tag + "-win-x64.zip", ["size"] = Package.Length, ["sha256"] = Hash(Package) },
+        ["stableVersions"] = history
+    };
+    private static Dictionary<string, object?> ManifestAsset(Dictionary<string, object?> value) => (Dictionary<string, object?>)value["asset"]!;
+    private static HttpResponseMessage Redirect(string address) => new(HttpStatusCode.Redirect)
+        { Headers = { Location = new Uri(address, UriKind.RelativeOrAbsolute) } };
     private static string Download(string tag) => Repository + "/releases/download/" + tag + "/WeChatFileDock-" + tag + "-win-x64.zip";
     private static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
     private static UpdateRelease ExpectedRelease() => new(new Version(0, 1, 7), "v0.1.7",
@@ -232,14 +394,16 @@ internal static class UpdateCheckRegression
         throw new Exception("Expected " + typeof(T).Name + " was not thrown.");
     }
     private sealed class InlineProgress(Action<double> report) : IProgress<double> { public void Report(double value) => report(value); }
-    private sealed class FakeHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    private sealed class FakeHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send, bool apiFallback = false) : HttpMessageHandler
     {
         public List<Uri> Requests { get; } = [];
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             Requests.Add(request.RequestUri!);
-            var response = await send(request, cancellationToken);
+            var response = apiFallback && request.RequestUri!.AbsoluteUri == ManifestAddress
+                ? new HttpResponseMessage(HttpStatusCode.NotFound)
+                : await send(request, cancellationToken);
             response.RequestMessage ??= request;
             return response;
         }

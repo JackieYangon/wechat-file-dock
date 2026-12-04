@@ -1,8 +1,8 @@
-﻿using Microsoft.Data.Sqlite;
+using Microsoft.Data.Sqlite;
 using System.Globalization;
 namespace WeChatFileDock.Core;
 
-public sealed class ArchiveStore
+public sealed partial class ArchiveStore
 {
     private readonly string _connectionString;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -310,6 +310,7 @@ public sealed class ArchiveStore
     });
     internal Task<long> PrepareAsync(ArchiveRecord record, string temporaryPath) => Run(async c =>
     {
+        await EnsureMigrationAllowsMutationAsync(c);
         using var cmd = Command(c, """
             INSERT INTO records(original_name,source_path,archive_path,source_id,category,extension,size,hash,discovered_ticks,archived_ticks,modified_ticks,status,note,temp_path)
             VALUES($name,$src,$dst,$sid,$cat,$ext,$size,$hash,$found,$arch,$mod,'Pending',$note,$temp);
@@ -388,13 +389,13 @@ public sealed class ArchiveStore
     public async Task DeleteAsync(long id)
     {
         await _recoveryGate.WaitAsync();
-        try { await DeleteCoreAsync(id); }
+        try { await Run(async c=> { await EnsureMigrationAllowsMutationAsync(c); return true; }); await DeleteCoreAsync(id); }
         finally { _recoveryGate.Release(); }
     }
     internal async Task RecoverExclusivelyAsync(Func<Task> recovery,CancellationToken ct)
     {
         await _recoveryGate.WaitAsync(ct);
-        try { await recovery(); }
+        try { if(await MigrationDefersRecoveryAsync()) return; await recovery(); }
         finally { _recoveryGate.Release(); }
     }
     // Recovery already owns the deletion/recovery gate when retrying a durable delete intent.
@@ -464,17 +465,21 @@ public sealed class ArchiveStore
             }
         }
     }
-    public Task ReimportIgnoredAsync() => Run(async c =>
+    public async Task ReimportIgnoredAsync()
     {
-        using var cmd=Command(c,"UPDATE records SET status='Retry' WHERE status IN ('Ignored','Skipped','Missing','Failed')"); await cmd.ExecuteNonQueryAsync(); return true;
-    });
+        await _recoveryGate.WaitAsync();
+        try
+        {
+            await Run(async c=>
+            {
+                await EnsureMigrationAllowsMutationAsync(c);
+                using var cmd=Command(c,"UPDATE records SET status='Retry' WHERE status IN ('Ignored','Skipped','Missing','Failed')");
+                await cmd.ExecuteNonQueryAsync(); return true;
+            });
+        }
+        finally { _recoveryGate.Release(); }
+    }
     private static ArchiveRecord Read(SqliteDataReader r) => new(r.GetInt64(0),r.GetString(1),r.GetString(2),r.GetString(3),r.GetString(4),
         (FileCategory)r.GetInt32(5),r.GetString(6),r.GetInt64(7),r.GetString(8),new DateTimeOffset(r.GetInt64(9),TimeSpan.Zero),
         new DateTimeOffset(r.GetInt64(10),TimeSpan.Zero),new DateTimeOffset(r.GetInt64(11),TimeSpan.Zero),r.GetString(12),r.IsDBNull(13)?null:r.GetString(13));
 }
-
-
-
-
-
-

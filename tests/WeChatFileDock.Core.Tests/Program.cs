@@ -37,6 +37,11 @@ var tests=new List<(string Name,Func<Task> Run)>
     ("filters pagination and statistics return correct records",QueryAndStatistics),
     ("format filters combine with category search source and date before paging",FormatFilterRegression.CombinesFiltersBeforePaging),
     ("format filters normalize extensions and parameterize unusual values",FormatFilterRegression.NormalizesAndParameterizesExtensions),
+    ("release manifest checks avoid anonymous API quota",UpdateCheckRegression.ManifestCheckAvoidsAnonymousApi),
+    ("release manifest redirects stay in official releases",UpdateCheckRegression.ManifestRedirectsStayInOfficialRelease),
+    ("release manifest schema rejects untrusted fields",UpdateCheckRegression.ManifestSchemaRejectsUntrustedFields),
+    ("only missing release manifests use API compatibility fallback",UpdateCheckRegression.OnlyMissingManifestUsesApiFallback),
+    ("release manifest transfer is bounded and cancellable",UpdateCheckRegression.ManifestTransferIsBoundedAndCancelable),
     ("update metadata checks never download packages",UpdateCheckRegression.LatestCheckNeverDownloads),
     ("update checks count stable versions across release pages",UpdateCheckRegression.CountsStableVersionsAcrossPages),
     ("update checks reject untrusted release metadata",UpdateCheckRegression.RejectsUntrustedReleaseMetadata),
@@ -101,6 +106,7 @@ var tests=new List<(string Name,Func<Task> Run)>
     ("missing archived file is reported accurately",MissingArchive),
     ("overlapping sources and drive-root ancestry are rejected",SourceOverlap),
 };
+tests.AddRange(ArchiveMigrationRegression.Cases);
 if(OperatingSystem.IsWindows())
 {
     tests.Insert(0,("WAL opens with a mapped SHM file and retains original table data",SqliteShmRegression.Run));

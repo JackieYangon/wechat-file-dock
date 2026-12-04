@@ -7,7 +7,7 @@
 <p align="center"><b>Keep received files close.</b><br />When a file reaches your computer, the dock keeps a copy. Find it, then drag it into your chat.</p>
 
 <p align="center">
-  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.7"><img src="https://img.shields.io/badge/Version-v0.1.7_Latest-555555?style=flat-square" alt="v0.1.7 Latest" /></a>
+  <a href="https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.8"><img src="https://img.shields.io/badge/Version-v0.1.8_Latest-555555?style=flat-square" alt="v0.1.8 Latest" /></a>
   <img src="https://img.shields.io/badge/Target-Windows_11_x64-555555?style=flat-square" alt="Windows 11 x64 target" />
   <img src="https://img.shields.io/badge/.NET-10_LTS-555555?style=flat-square" alt=".NET 10 LTS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License" /></a>
@@ -77,13 +77,13 @@ Right-click the tray icon to show or hide the dock, open file management or the 
 
 ## Get and run the app
 
-Download the [v0.1.7 portable ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.7/WeChatFileDock-v0.1.7-win-x64.zip), or visit the [Release page](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.7) for notes and the [SHA256 checksum list](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.7/SHA256SUMS.txt). This version is published as GitHub Latest.
+Download the [v0.1.8 portable ZIP](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.8/WeChatFileDock-v0.1.8-win-x64.zip), or visit the [Release page](https://github.com/JackieYangon/wechat-file-dock/releases/tag/v0.1.8) for notes and the [SHA256 checksum list](https://github.com/JackieYangon/wechat-file-dock/releases/download/v0.1.8/SHA256SUMS.txt). This version is published as GitHub Latest.
 
 **Extract the entire ZIP and run `WeChatFileDock.exe` inside it.** No installer is required. Do not move the EXE away from its dependencies. After exiting the app, you can move or delete the extracted program folder; default app data and archived files are stored separately and are retained.
 
 In Settings, use “检查更新” (Check for updates), or toggle daily automatic checks. Automatic checks remind you when you are at least three stable releases behind, without repeatedly prompting for the same release. **Downloading and updating starts only after you click “下载并重启更新” (Download, update and restart).** Choose “稍后” (Later) to keep using the current version. Settings and archives are retained, and the app reopens when the update finishes. Checks connect to GitHub; retry later if the network is unavailable.
 
-Version 0.1.6 and earlier need one manual ZIP upgrade before in-app updating becomes available.
+Version 0.1.6 and earlier need one manual ZIP upgrade before in-app updating becomes available. If an older version reports that GitHub is temporarily limiting update requests, also upgrade manually once: exit the old app, extract the complete new ZIP into a new program folder, and run it. Default settings and archives are retained. This release fixes that update-check failure.
 
 Developers can build from source on Windows:
 
@@ -108,7 +108,7 @@ The default application data directory is `%LOCALAPPDATA%\WeChatFileDock`; choos
 | Archive directory | Actual file copies, usable without the app |
 | Rolling logs | Diagnose permission, storage, and watcher errors; no document or image contents |
 
-Files are organized by source, category, and year/month. Different content with the same name is preserved separately. Deleting a source does not delete its copy, and archives are not cleaned automatically. Changing the archive location affects future files and does not move existing copies. Back up the copies, settings, and index together.
+Files are organized by source, category, and year/month. Different content with the same name is preserved separately. Deleting a source does not delete its copy, and archives are not cleaned automatically. **Saving a new archive location also moves all indexed historical copies there.** Progress is shown, and old copies are removed only after the new copies are verified. Keep the old drive connected and allow enough free space. Saving the selected location also consolidates copies left in older locations by previous versions. Back up the copies, settings, and index together.
 
 Times shown are archive times or file modification times, **not WeChat message timestamps**. A detected folder is a candidate source, not proof of a currently signed-in account.
 

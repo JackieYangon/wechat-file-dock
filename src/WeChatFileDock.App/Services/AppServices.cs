@@ -12,17 +12,23 @@ public sealed class AppServices : IAsyncDisposable
     public ArchiveStore Store { get; } = new(Path.Combine(SettingsStore.DataDirectory, "index.sqlite"));
     public ArchiveEngine? Engine { get; private set; }
     public bool IsInitialized { get; private set; }
+    public bool IsMigrating { get; private set; }
+    public ArchiveMigrationProgress? MigrationProgress { get; private set; }
+    public string ArchiveMigrationSummary { get; private set; } = "";
+    private string _migrationWarning = "";
     private string _status = "选择来源目录，开始保留文件";
     public string Status
     {
         get
         {
             var status = _status;
+            if (IsMigrating) return status;
             var engine = Engine;
             var warning = engine?.SourceWarning;
             if (!string.IsNullOrEmpty(warning) && !status.Contains(warning, StringComparison.Ordinal)) status += " · " + warning;
             if (engine?.IsPaused == true && !status.StartsWith("已暂停归档", StringComparison.Ordinal) && !status.Contains("归档保持暂停", StringComparison.Ordinal))
                 status = "已暂停归档 · " + status;
+            if (_migrationWarning.Length > 0 && !status.Contains(_migrationWarning, StringComparison.Ordinal)) status += " · " + _migrationWarning;
             return status;
         }
         private set => _status = value;
@@ -36,6 +42,9 @@ public sealed class AppServices : IAsyncDisposable
         {
             if (_disposed) return;
             await Store.InitializeAsync();
+            var recovery = await Task.Run(() => new ArchiveMigrationService(Store).RecoverAsync(Settings.ArchiveRoot,
+                Settings.Sources, persistArchiveRoot: PersistRecoveredArchiveRootAsync));
+            _migrationWarning = CleanupWarning(recovery.CleanupPendingFiles);
             var sources = await Store.ResolveSourcesAsync(Settings.Sources);
             var sourcesChanged = !Settings.Sources.SequenceEqual(sources);
             Settings.Sources = sources.ToList();
@@ -97,18 +106,44 @@ public sealed class AppServices : IAsyncDisposable
         var wasPaused = previousEngine?.IsPaused == true;
         var placementAtSnapshot = PlacementOf(previousSettings);
         var snapshot = SettingsStore.CaptureSnapshot();
+        var migrationService = new ArchiveMigrationService(Store);
+        var needsMigration = !SameDirectory(previousSettings.ArchiveRoot, settings.ArchiveRoot) ||
+            await migrationService.NeedsMigrationAsync(settings.ArchiveRoot);
+        ArchiveMigrationSummary = "";
+        ArchiveMigrationTransaction? migration = null;
+        bool migrationRolledBack = true;
+        bool retainMigrationForRecovery = false;
 
         // A read-only file, full disk or failed atomic replacement must leave the
         // currently running monitor untouched. Only switch engines after this succeeds.
         // SettingsWindow has no geometry inputs. Its candidate may already be
         // stale after the lifecycle/source-resolution awaits; the live dock wins.
         CopyPlacement(previousSettings, settings);
-        SettingsStore.Save(settings);
+        // Preflight the settings destination without publishing a new root before
+        // a migration journal exists. A read-only file leaves the old engine intact.
+        SettingsStore.Save(needsMigration ? previousSettings : settings);
         try
         {
+            if (needsMigration)
+            {
+                IsMigrating = true;
+                Status = "正在准备迁移已有归档，监控会暂时停止。";
+                Changed?.Invoke(this, EventArgs.Empty);
+            }
             if (previousEngine is not null) await DisposeEngineAsync(previousEngine);
             Engine = null;
-            await RestartEngineAsync(settings, wasPaused);
+            if (needsMigration)
+            {
+                var sources = previousSettings.Sources.Concat(settings.Sources)
+                    .DistinctBy(source => PathPolicy.Normalize(source.Path), StringComparer.OrdinalIgnoreCase).ToArray();
+                migration = await Task.Run(() => migrationService.PrepareAsync(previousSettings.ArchiveRoot,
+                    settings.ArchiveRoot, sources, new MigrationProgressReporter(this)));
+                CopyPlacement(previousSettings, settings);
+                SettingsStore.Save(settings);
+            }
+            // A new worker must not add records while the migration can still be
+            // rolled back. Core defers pending-file recovery until the decision.
+            await RestartEngineAsync(settings, needsMigration || wasPaused);
 
             // Window placement can be saved while startup awaits a baseline scan.
             // Merge only its live geometry, then persist and publish without an
@@ -116,9 +151,38 @@ public sealed class AppServices : IAsyncDisposable
             CopyPlacement(previousSettings, settings);
             SettingsStore.Save(settings);
             Settings = settings;
+            if (migration is not null)
+            {
+                // Publish before this await so independent placement saves write
+                // the candidate root. A failed pre-commit operation still rolls back.
+                var result = await Task.Run(() => migration.CommitAsync());
+                _migrationWarning = CleanupWarning(result.CleanupPendingFiles);
+                ArchiveMigrationSummary = $"已将 {result.MigratedFiles} 个已有归档统一到所选位置。" +
+                    (result.MissingFiles > 0 ? $" {result.MissingFiles} 个副本原本已缺失，已保留记录。" : "") +
+                    (_migrationWarning.Length > 0 ? " " + _migrationWarning : "");
+                bool recovered = true;
+                try { if (Engine is not null) await Engine.RecoverAsync(); }
+                catch (Exception recoveryError)
+                {
+                    recovered = false;
+                    Diagnostics.Write("Archive migration committed; pending files will recover on restart", recoveryError);
+                    _migrationWarning = "待处理副本恢复尚未完成，已保持暂停；请重新打开程序完成恢复。";
+                    ArchiveMigrationSummary += " " + _migrationWarning;
+                }
+                if (recovered && !wasPaused) Engine?.Resume();
+                Status = ArchiveMigrationSummary + (Engine?.IsPaused == true ? " 归档保持暂停。" : " 已恢复后台归档。");
+            }
         }
         catch (Exception applyError)
         {
+            if (migration?.IsCommitted == true)
+            {
+                // Old copies may already have been cleaned. Never reverse a
+                // durable commit because an observer or resume notification failed.
+                Settings = settings;
+                Diagnostics.Write("Archive migration committed; post-commit notification failed", applyError);
+                throw new InvalidOperationException("归档已迁移到新位置，但恢复监控时遇到问题。请重新打开程序。", applyError);
+            }
             var rollbackErrors = new List<Exception>();
             var failedEngine = Engine;
             Engine = null;
@@ -129,6 +193,7 @@ public sealed class AppServices : IAsyncDisposable
                 try { await DisposeEngineAsync(failedEngine); }
                 catch (Exception cleanupError) { rollbackErrors.Add(cleanupError); }
             }
+            if (ReferenceEquals(Settings, settings)) CopyPlacement(settings, previousSettings);
             Settings = previousSettings;
             try
             {
@@ -139,9 +204,43 @@ public sealed class AppServices : IAsyncDisposable
                 if (PlacementOf(previousSettings) != placementAtSnapshot) SettingsStore.Save(previousSettings);
                 else SettingsStore.RestoreSnapshot(snapshot);
             }
-            catch (Exception restoreError) { rollbackErrors.Add(restoreError); }
+            catch (Exception restoreError)
+            {
+                rollbackErrors.Add(restoreError);
+                if (needsMigration)
+                {
+                    migrationRolledBack = false;
+                    retainMigrationForRecovery = true;
+                }
+            }
+            // Persist the old root before clearing its recovery decision. If the
+            // settings write fails, the journal must remain authoritative at restart.
+            if (migrationRolledBack && migration is not null)
+            {
+                try { await Task.Run(() => migration.RollbackAsync()); }
+                catch (Exception migrationError)
+                {
+                    migrationRolledBack = false;
+                    retainMigrationForRecovery = true;
+                    rollbackErrors.Add(migrationError);
+                }
+            }
+            else if (migrationRolledBack && needsMigration)
+            {
+                // Prepare can fail before returning a transaction. Verify its
+                // journal has recovered before an old engine may touch partials.
+                try
+                {
+                    var expectedRoot = previousSettings.ArchiveRoot;
+                    var recovery = await Task.Run(() => migrationService.RecoverAsync(expectedRoot, previousSettings.Sources,
+                        persistArchiveRoot: PersistRecoveredArchiveRootAsync));
+                    if (!SameDirectory(recovery.ArchiveRoot, expectedRoot))
+                        throw new InvalidOperationException("归档迁移恢复位置与原配置不一致，请重新启动以完成恢复。");
+                }
+                catch (Exception migrationError) { migrationRolledBack = false; rollbackErrors.Add(migrationError); }
+            }
 
-            if (previousEngine is not null)
+            if (previousEngine is not null && migrationRolledBack)
             {
                 try
                 {
@@ -183,7 +282,44 @@ public sealed class AppServices : IAsyncDisposable
             Changed?.Invoke(this, EventArgs.Empty);
             throw;
         }
+        finally
+        {
+            IsMigrating = false;
+            MigrationProgress = null;
+            if (migration is not null && !retainMigrationForRecovery)
+            {
+                try { await migration.DisposeAsync(); }
+                catch (Exception cleanupError) { Diagnostics.Write("Archive migration recovery remains pending", cleanupError); }
+            }
+        }
         SettingsChanged?.Invoke(this, EventArgs.Empty);
+        if (needsMigration) Changed?.Invoke(this, EventArgs.Empty);
+    }
+    private static bool SameDirectory(string first, string second)
+        => PathPolicy.Normalize(first).Equals(PathPolicy.Normalize(second), StringComparison.OrdinalIgnoreCase);
+    private Task PersistRecoveredArchiveRootAsync(string archiveRoot)
+    {
+        if (SameDirectory(Settings.ArchiveRoot, archiveRoot)) return Task.CompletedTask;
+        var previousRoot = Settings.ArchiveRoot;
+        Settings.ArchiveRoot = archiveRoot;
+        try { SettingsStore.Save(Settings); }
+        catch { Settings.ArchiveRoot = previousRoot; throw; }
+        return Task.CompletedTask;
+    }
+    private static string CleanupWarning(int count)
+        => count > 0 ? $"{count} 个旧副本暂未清理，已保留并将在下次启动时重试。" : "";
+    private sealed class MigrationProgressReporter(AppServices services) : IProgress<ArchiveMigrationProgress>
+    {
+        public void Report(ArchiveMigrationProgress progress) => services.ReportMigrationProgress(progress);
+    }
+    private void ReportMigrationProgress(ArchiveMigrationProgress progress)
+    {
+        if (!IsMigrating) return;
+        MigrationProgress = progress;
+        Status = progress.TotalFiles > 0
+            ? $"正在迁移归档 · {progress.Stage} · {progress.CompletedFiles}/{progress.TotalFiles} 个文件"
+            : "正在迁移归档 · " + progress.Stage;
+        Changed?.Invoke(this, EventArgs.Empty);
     }
     private static (int? X, int? Y, int Width, int Height) PlacementOf(DockSettings settings)
         => (settings.X, settings.Y, settings.Width, settings.Height);
@@ -192,8 +328,8 @@ public sealed class AppServices : IAsyncDisposable
     private ArchiveEngine CreateEngine(DockSettings settings)
     {
         var engine = new ArchiveEngine(Store, settings.ArchiveRoot, settings.Sources.Where(s => s.Enabled).ToArray(), settings.Categories);
-        engine.StatusChanged += (_, status) => { if (!ReferenceEquals(Engine, engine)) return; Status = status; Changed?.Invoke(this, EventArgs.Empty); };
-        engine.ScanProgressChanged += (_, progress) => { if (ReferenceEquals(Engine, engine) && progress.IsScanning) { Status = $"扫描发现 {progress.Discovered} 个文件 · {engine.PendingCount} 个待处理"; Changed?.Invoke(this, EventArgs.Empty); } };
+        engine.StatusChanged += (_, status) => { if (!ReferenceEquals(Engine, engine)) return; if (!IsMigrating) Status = status; Changed?.Invoke(this, EventArgs.Empty); };
+        engine.ScanProgressChanged += (_, progress) => { if (ReferenceEquals(Engine, engine) && progress.IsScanning) { if (!IsMigrating) Status = $"扫描发现 {progress.Discovered} 个文件 · {engine.PendingCount} 个待处理"; Changed?.Invoke(this, EventArgs.Empty); } };
         engine.Changed += (_, _) => { if (ReferenceEquals(Engine, engine)) Changed?.Invoke(this, EventArgs.Empty); };
         return engine;
     }
@@ -242,11 +378,37 @@ public sealed class AppServices : IAsyncDisposable
     }
     public void TogglePause()
     {
-        if (Engine is null || _disposed) return;
+        if (Engine is null || _disposed || IsMigrating) return;
         if (Engine.IsPaused) Engine.Resume(); else Engine.Pause();
+    }
+    public async Task DeleteArchivesAsync(IEnumerable<long> recordIds)
+    {
+        var ids = recordIds.Distinct().ToArray();
+        if (!await _lifecycle.WaitAsync(0))
+            throw new InvalidOperationException("正在保存设置或迁移归档，请完成后再删除副本。");
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            foreach (var id in ids) await Store.DeleteAsync(id);
+            Changed?.Invoke(this, EventArgs.Empty);
+        }
+        finally { _lifecycle.Release(); }
+    }
+    public async Task ReimportIgnoredAsync()
+    {
+        if (!await _lifecycle.WaitAsync(0))
+            throw new InvalidOperationException("正在保存设置或迁移归档，请完成后再重新导入文件。");
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            await Store.ReimportIgnoredAsync();
+            Changed?.Invoke(this, EventArgs.Empty);
+        }
+        finally { _lifecycle.Release(); }
     }
     public async Task ScanAsync(CancellationToken cancellationToken = default)
     {
+        if (IsMigrating) { Changed?.Invoke(this, EventArgs.Empty); return; }
         if (Engine is null || !Engine.IsRunning) { Status = "请先在设置中选择来源目录并开始归档"; Changed?.Invoke(this, EventArgs.Empty); return; }
         await Engine.ScanAsync(cancellationToken);
     }

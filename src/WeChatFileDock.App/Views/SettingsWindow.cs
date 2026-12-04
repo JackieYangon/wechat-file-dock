@@ -25,6 +25,8 @@ public sealed class SettingsWindow : Window
     private readonly CheckBox _startup = new() { Content = "登录 Windows 后自动启动（默认关闭）" };
     private readonly Slider _transparency = new() { Minimum = 0, Maximum = 100, StepFrequency = 1, Header = "背景透明度" };
     private readonly List<(FileCategory Category, CheckBox Check)> _types = [];
+    private readonly List<Button> _buttons = [];
+    private readonly Button _saveButton;
     private CancellationTokenSource? _scanCancellation;
     private readonly AcrylicService _acrylic;
     private bool _busy;
@@ -49,7 +51,7 @@ public sealed class SettingsWindow : Window
         _archive.Text = services.Settings.ArchiveRoot;
         panel.Children.Add(_archive);
         panel.Children.Add(Button("更改归档位置…", async () => { var p = await PickFolderAsync(); if (p is not null) _archive.Text = p; }));
-        panel.Children.Add(new TextBlock { Text = "更改位置仅影响之后的归档，已存文件仍保留在原位置并可继续查找。来源与归档目录不能相同、互相包含或经过目录链接。", TextWrapping = TextWrapping.Wrap, FontSize = 12, Opacity = .65 });
+        panel.Children.Add(new TextBlock { Text = "保存后会把已有归档（包括以前位置中的副本）统一迁移到此处。迁移时暂时停止监控，复制并校验成功后再清理旧副本；微信中的原文件不变。请确保新位置空间充足。来源与归档目录不能相同、互相包含或经过目录链接。", TextWrapping = TextWrapping.Wrap, FontSize = 12, Opacity = .65 });
         _import.IsChecked = services.Settings.ImportExisting;
         panel.Children.Add(_import);
         panel.Children.Add(Heading("3  归档这些类型"));
@@ -95,15 +97,23 @@ public sealed class SettingsWindow : Window
         operations.Children.Add(Button("取消扫描", () => { _scanCancellation?.Cancel(); _services.Engine?.CancelScan(); _message.Text = "已请求取消当前扫描，已归档文件保持不变。"; return Task.CompletedTask; }));
         operations.Children.Add(Button("暂停 / 恢复", () => { services.TogglePause(); _message.Text = services.Status; return Task.CompletedTask; }));
         panel.Children.Add(operations);
-        panel.Children.Add(Button("重新导入已忽略文件", async () => { await services.Store.ReimportIgnoredAsync(); await ScanAsync(); }));
+        panel.Children.Add(Button("重新导入已忽略文件", async () => { await services.ReimportIgnoredAsync(); await ScanAsync(); }));
         panel.Children.Add(Button("打开诊断日志", () => { Directory.CreateDirectory(Diagnostics.DirectoryPath); Process.Start(new ProcessStartInfo(Diagnostics.DirectoryPath) { UseShellExecute = true }); return Task.CompletedTask; }));
         panel.Children.Add(new TextBlock { Text = "配置与索引：" + SettingsStore.DataDirectory + "\n时间字段为本地发现 / 归档 / 文件修改时间，不是聊天发送时间。", FontSize = 11, Opacity = .6, TextWrapping = TextWrapping.Wrap });
         panel.Children.Add(_progress); panel.Children.Add(_message);
-        panel.Children.Add(Button(services.Settings.SetupComplete ? "保存设置" : "开始归档", SaveAsync));
+        _saveButton = Button(services.Settings.SetupComplete ? "保存设置" : "开始归档", SaveAsync);
+        panel.Children.Add(_saveButton);
         Content = root;
         _acrylic = new AcrylicService(this, root, services.Settings.Transparency);
         WindowPlacementHelper.Restore(this, null, null, 690, 800);
         foreach (var source in services.Settings.Sources) AddSource(source);
+        EventHandler migrationChanged = (_, _) => DispatcherQueue.TryEnqueue(() =>
+        {
+            UpdateBusyState();
+            if (_services.IsMigrating) _message.Text = _services.Status;
+        });
+        services.Changed += migrationChanged;
+        Closed += (_, _) => services.Changed -= migrationChanged;
         Closed += (_, _) => { _scanCancellation?.Cancel(); _acrylic.Dispose(); ((App)Application.Current).RestoreAppearance(); };
         root.Loaded += async (_, _) => { try { await UpdateStatisticsAsync(); if (_sourceRows.Count == 0) await DiscoverAsync(); } catch (Exception ex) { Diagnostics.Write("Settings loading failed", ex); _message.Text = "无法读取归档信息，请查看诊断日志。来源目录仍可手动配置。"; } };
     }
@@ -111,8 +121,26 @@ public sealed class SettingsWindow : Window
     private Button Button(string text, Func<Task> action)
     {
         var button = new Button { Content = text };
-        button.Click += async (_, _) => { try { await action(); } catch (OperationCanceledException) { _message.Text = "扫描已取消，已归档的文件保持不变。"; } catch (Exception ex) { Diagnostics.Write(text + " failed", ex); _message.Text = ex is InvalidOperationException or ArgumentException ? ex.Message : "操作未完成。请检查目录权限、可用空间，或打开诊断日志。"; } };
+        _buttons.Add(button);
+        button.Click += async (_, _) => { if (_services.IsMigrating) { _message.Text = _services.Status; return; } try { await action(); } catch (OperationCanceledException) { _message.Text = "扫描已取消，已归档的文件保持不变。"; } catch (Exception ex) { Diagnostics.Write(text + " failed", ex); _message.Text = ex is InvalidOperationException or ArgumentException ? ex.Message : "操作未完成。请检查目录权限、可用空间，或打开诊断日志。"; } };
         return button;
+    }
+    private void UpdateBusyState()
+    {
+        bool editingEnabled = !_busy && !_services.IsMigrating;
+        foreach (var button in _buttons) button.IsEnabled = editingEnabled;
+        _saveButton.IsEnabled = editingEnabled;
+        foreach (var row in _sourceRows) row.Check.IsEnabled = editingEnabled;
+        foreach (var type in _types) type.Check.IsEnabled = editingEnabled;
+        _import.IsEnabled = _pin.IsEnabled = _show.IsEnabled = _startup.IsEnabled = _transparency.IsEnabled = editingEnabled;
+        _progress.Visibility = _busy || _services.IsMigrating || _scanCancellation is not null ? Visibility.Visible : Visibility.Collapsed;
+        if (_services.IsMigrating && _services.MigrationProgress is { TotalFiles: > 0 } progress)
+        {
+            _progress.IsIndeterminate = false;
+            _progress.Maximum = progress.TotalFiles;
+            _progress.Value = Math.Clamp(progress.CompletedFiles, 0, progress.TotalFiles);
+        }
+        else _progress.IsIndeterminate = true;
     }
     private void AddSource(SourceFolder source)
     {
@@ -123,20 +151,20 @@ public sealed class SettingsWindow : Window
         description.Children.Add(new TextBlock { Text = source.Evidence + (Directory.Exists(source.Path) ? "" : " · 目录暂不可用"), TextWrapping = TextWrapping.Wrap, FontSize = 11, Opacity = .6 });
         var check = new CheckBox { Content = description, IsChecked = source.Enabled, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         var remove = new Button { Content = "移除", Padding = new Thickness(8, 4, 8, 4), VerticalAlignment = VerticalAlignment.Top };
-        remove.Click += (_, _) => { _sources.Children.Remove(row); _sourceRows.RemoveAll(s => ReferenceEquals(s.Check, check)); };
+        remove.Click += (_, _) => { if (_busy || _services.IsMigrating) return; _sources.Children.Remove(row); _sourceRows.RemoveAll(s => ReferenceEquals(s.Check, check)); };
         Grid.SetColumn(remove, 1); row.Children.Add(check); row.Children.Add(remove); _sources.Children.Add(row); _sourceRows.Add((source, check));
     }
     private async Task DiscoverAsync(IEnumerable<string>? extra = null)
     {
         if (_busy) return;
-        _busy = true; _progress.Visibility = Visibility.Visible;
+        _busy = true; UpdateBusyState();
         try
         {
             var found = await new DiscoveryService().DiscoverAsync(extra);
             if (found.Count == 0) _message.Text = "未能自动找到微信附件目录。请添加微信的保存位置或具体附件目录。";
             else AddDiscoveredSources(found);
         }
-        finally { _busy = false; _progress.Visibility = Visibility.Collapsed; }
+        finally { _busy = false; UpdateBusyState(); }
     }
     private void AddDiscoveredSources(IReadOnlyList<SourceFolder> found)
     {
@@ -175,12 +203,12 @@ public sealed class SettingsWindow : Window
     }
     private async Task SaveAsync()
     {
-        if (_busy) return;
+        if (_busy || _services.IsMigrating) return;
         var categories = _types.Where(t => t.Check.IsChecked == true).Select(t => t.Category).ToList();
         if (categories.Count == 0) throw new InvalidOperationException("请至少选择一种文件类型。");
         var old = _services.Settings;
         var settings = new DockSettings { SetupComplete = true, ArchiveRoot = _archive.Text, Sources = _sourceRows.Select(s => s.Source with { Enabled = s.Check.IsChecked == true }).ToList(), Categories = categories, ImportExisting = _import.IsChecked == true, Transparency = _transparency.Value, AlwaysOnTop = _pin.IsChecked == true, ShowOnLaunch = _show.IsChecked == true, RunAtLogin = _startup.IsChecked == true, X = old.X, Y = old.Y, Width = old.Width, Height = old.Height };
-        _busy = true; _progress.Visibility = Visibility.Visible;
+        _busy = true; UpdateBusyState();
         try
         {
             await _services.ApplyAsync(settings);
@@ -200,9 +228,10 @@ public sealed class SettingsWindow : Window
             _message.Text = _services.Engine?.IsRunning == true
                 ? _services.Engine.IsPaused ? "设置已保存，归档保持暂停。可以关闭此窗口。" : "设置已保存，后台归档已启动。可以关闭此窗口。"
                 : "设置已保存，基线扫描已取消。请再次开始归档以启动监控。";
+            if (_services.ArchiveMigrationSummary.Length > 0) _message.Text = _services.ArchiveMigrationSummary + "\n" + _message.Text;
             await UpdateStatisticsAsync();
         }
-        finally { _busy = false; _progress.Visibility = Visibility.Collapsed; }
+        finally { _busy = false; UpdateBusyState(); }
     }
     private async Task ScanAsync()
     {
@@ -216,7 +245,7 @@ public sealed class SettingsWindow : Window
         });
         if (engine is not null) engine.ScanProgressChanged += progress;
         try { await _services.ScanAsync(_scanCancellation.Token); _message.Text = _services.Status; await UpdateStatisticsAsync(); }
-        finally { if (engine is not null) engine.ScanProgressChanged -= progress; _scanCancellation.Dispose(); _scanCancellation = null; _progress.Visibility = Visibility.Collapsed; }
+        finally { if (engine is not null) engine.ScanProgressChanged -= progress; _scanCancellation.Dispose(); _scanCancellation = null; UpdateBusyState(); }
     }
     private async Task UpdateStatisticsAsync()
     {

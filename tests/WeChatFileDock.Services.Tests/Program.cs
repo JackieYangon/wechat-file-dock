@@ -36,7 +36,8 @@ internal static class Program
                 "invalid-settings", "locked-settings", "offline-settings", "missing-settings", "source-identity",
                 "geometry-success", "geometry-rollback", "geometry-paused-rollback", "geometry-rollback-unchanged", "geometry-early-await", "paused-save", "journal-handoff", "journal-handoff-cleanup",
                 "auto-setup", "auto-fallback", "auto-preserve", "auto-concurrent",
-                "update-preferences", "update-preferences-corrupt", "update-preferences-locked" })
+                "update-preferences", "update-preferences-corrupt", "update-preferences-locked",
+                "migration-history", "migration-consolidate", "migration-rollback", "migration-startup", "migration-cleanup" })
             {
                 var directory = Path.Combine(fixtureRoot, name);
                 Directory.CreateDirectory(directory);
@@ -68,7 +69,7 @@ internal static class Program
                 Require(child.ExitCode == 0, name + " child failed with exit " + child.ExitCode);
                 Console.WriteLine("PASS " + name);
             }
-            Console.WriteLine("PASS 25 isolated service scenarios; real settings files, SQLite and filesystem watchers.");
+            Console.WriteLine("PASS 30 isolated service scenarios; real settings files, SQLite and filesystem watchers.");
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine("FAIL " + ex); return 1; }
@@ -119,6 +120,11 @@ internal static class Program
                 case "update-preferences": await UpdatePreferencesRegression.DefaultsAndPersistenceAsync(root); break;
                 case "update-preferences-corrupt": await UpdatePreferencesRegression.CorruptRecoveryAsync(root); break;
                 case "update-preferences-locked": await UpdatePreferencesRegression.LockedFilesAsync(root); break;
+                case "migration-history": await ArchiveMigrationServiceRegression.MoveHistoryAndPausedReviewsAsync(root); break;
+                case "migration-consolidate": await ArchiveMigrationServiceRegression.ConsolidateExistingRootAsync(root); break;
+                case "migration-rollback": await ArchiveMigrationServiceRegression.PendingRollbackAsync(root); break;
+                case "migration-startup": await ArchiveMigrationServiceRegression.StartupRecoveryAsync(root); break;
+                case "migration-cleanup": await ArchiveMigrationServiceRegression.CleanupRetryAsync(root); break;
                 default: throw new ArgumentException("Unknown isolated test case.");
             }
             return 0;

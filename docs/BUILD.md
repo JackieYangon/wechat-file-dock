@@ -99,6 +99,18 @@ Get-FileHash -Algorithm SHA256 artifacts/WeChatFileDock-win-x64-<构建标识>.z
 
 解压后运行 `WeChatFileDock.exe`。默认配置、索引、日志和归档位于当前用户 LocalAppData，程序不会把设置写入安装目录。
 
+## 正式 Release 与更新清单
+
+正式 Release 除免安装 ZIP 和 `SHA256SUMS.txt` 外，还须附带 `update.json`。先为最终 ZIP 生成清单，`StableVersions` 仅包含已发布的正式版与本次版本（排除草稿、预发布），例如：
+
+```powershell
+./scripts/create-update-manifest.ps1 `
+  -ZipPath artifacts/WeChatFileDock-v0.1.8-win-x64.zip -Tag v0.1.8 `
+  -StableVersions v0.1.5,v0.1.6,v0.1.7,v0.1.8 -OutputPath artifacts/update.json
+```
+
+脚本从最终 ZIP 计算大小和 SHA256，拒绝覆盖已有清单。将三个文件上传到草稿 Release，核对服务器资产大小和 SHA256 后再发布为 Latest。客户端读取固定的 `releases/latest/download/update.json`，避免匿名 REST API 额度耗尽；未附清单的旧版本才使用 API 兼容方式。版本历史决定自动提醒的间隔，不能将预发布计入正式历史。
+
 ## CI
 
 `.github/workflows/windows.yml` 在 Windows runner 上执行 `scripts/test.ps1`、应用构建和自包含发布，然后上传 ZIP 与 SHA256。它可以手动触发，也会响应主分支推送和 pull request。
